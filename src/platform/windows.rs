@@ -119,7 +119,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let sc = info.scanCode as u16;
         let hid = match info.vkCode as u16 {
             VK_PAUSE => Some(keymap::HID_PAUSE),
+            // Windows sends a synthetic Left Ctrl (sc 0x21D) around AltGr on international layouts.
+            VK_LCONTROL if sc == 0x21D => None,
+            VK_LCONTROL => Some(0xE0),
+            VK_RCONTROL => Some(0xE4),
+            VK_LSHIFT => Some(0xE1),
             VK_RSHIFT => Some(0xE5),
+            VK_LMENU => Some(0xE2),
+            VK_RMENU => Some(0xE6),
+            VK_LWIN => Some(0xE3),
+            VK_RWIN => Some(0xE7),
+            VK_CONTROL => Some(if ext { 0xE4 } else { 0xE0 }),
+            VK_MENU => Some(if ext { 0xE6 } else { 0xE2 }),
+            VK_SHIFT => Some(if ext { 0xE5 } else { 0xE1 }),
             // "Fake shift" the keyboard sends around navigation keys when NumLock is on.
             _ if sc == 0x2A && ext => None,
             _ if sc == 0 => None,
@@ -219,10 +231,8 @@ fn show_cursor() {
     }
 }
 
-fn send(inputs: &[INPUT]) {
-    unsafe {
-        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
-    }
+fn send(inputs: &[INPUT]) -> u32 {
+    unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) }
 }
 
 fn mouse(dx: i32, dy: i32, data: u32, flags: u32) -> INPUT {
@@ -283,7 +293,10 @@ pub fn inject_key(hid: u16, down: bool) {
         let ext = if sc & 0xFF00 == 0xE000 { KEYEVENTF_EXTENDEDKEY } else { 0 };
         KEYBDINPUT { wVk: 0, wScan: sc & 0xFF, dwFlags: KEYEVENTF_SCANCODE | ext | up, time: 0, dwExtraInfo: MAGIC_INFO }
     };
-    send(&[INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }]);
+    let sent = send(&[INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }]);
+    if sent == 0 && !down && keymap::is_modifier(hid) {
+        log::warn!("SendInput blocked releasing modifier {hid:#x} (elevated foreground window?)");
+    }
 }
 
 /// How long ago (ms) this computer's own keyboard or mouse was last used.

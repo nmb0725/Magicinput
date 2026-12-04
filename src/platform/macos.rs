@@ -196,6 +196,7 @@ extern "C" fn tap_callback(_proxy: Ref, ty: u32, ev: Ref, _refcon: Ref) -> Ref {
     unsafe {
         if ty == TAP_DISABLED_TIMEOUT || ty == TAP_DISABLED_USER {
             CGEventTapEnable(TAP.load(Ordering::SeqCst), true);
+            core().release_forwarded();
             return ev;
         }
         if CGEventGetIntegerValueField(ev, F_USER_DATA) == MAGIC {
@@ -243,8 +244,8 @@ extern "C" fn tap_callback(_proxy: Ref, ty: u32, ev: Ref, _refcon: Ref) -> Ref {
                     return if swallow { null_mut() } else { ev };
                 }
                 hid.and_then(|hid| {
-                    let mask = modifier_device_mask(hid)?;
-                    Some(LocalEvent::Key { hid, down: CGEventGetFlags(ev) & mask != 0 })
+                    let down = modifier_is_down(hid, CGEventGetFlags(ev))?;
+                    Some(LocalEvent::Key { hid, down })
                 })
             }
             _ => None,
@@ -257,19 +258,34 @@ extern "C" fn tap_callback(_proxy: Ref, ty: u32, ev: Ref, _refcon: Ref) -> Ref {
     }
 }
 
-/// Device-dependent flag bit for each modifier (lets us tell left from right).
-fn modifier_device_mask(hid: u16) -> Option<u64> {
+fn modifier_masks(hid: u16) -> Option<(u64, u64, u64)> {
     Some(match hid {
-        0xE0 => 0x0001,
-        0xE1 => 0x0002,
-        0xE5 => 0x0004,
-        0xE3 => 0x0008,
-        0xE7 => 0x0010,
-        0xE2 => 0x0020,
-        0xE6 => 0x0040,
-        0xE4 => 0x2000,
+        0xE0 => (0x0001, 0x0001 | 0x2000, 0x0004_0000),
+        0xE4 => (0x2000, 0x0001 | 0x2000, 0x0004_0000),
+        0xE1 => (0x0002, 0x0002 | 0x0004, 0x0002_0000),
+        0xE5 => (0x0004, 0x0002 | 0x0004, 0x0002_0000),
+        0xE2 => (0x0020, 0x0020 | 0x0040, 0x0008_0000),
+        0xE6 => (0x0040, 0x0020 | 0x0040, 0x0008_0000),
+        0xE3 => (0x0008, 0x0008 | 0x0010, 0x0010_0000),
+        0xE7 => (0x0010, 0x0008 | 0x0010, 0x0010_0000),
         _ => return None,
     })
+}
+
+/// Device-dependent flag bit for each modifier (lets us tell left from right).
+fn modifier_device_mask(hid: u16) -> Option<u64> {
+    modifier_masks(hid).map(|(dev, _, _)| dev)
+}
+
+fn modifier_is_down(hid: u16, flags: u64) -> Option<bool> {
+    let (dev, pair_dev, generic) = modifier_masks(hid)?;
+    if flags & generic == 0 {
+        Some(false)
+    } else if flags & pair_dev != 0 {
+        Some(flags & dev != 0)
+    } else {
+        Some(true)
+    }
 }
 
 fn modifier_flags(mods: &[u16]) -> u64 {
@@ -489,4 +505,23 @@ pub fn idle_ms() -> u64 {
 /// Show a file in Finder.
 pub fn reveal(path: &std::path::Path) {
     let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_modifier_down_and_up_with_device_and_generic_flags() {
+        // Apple keyboard: left ctrl down, then released while right ctrl stays down, then both released.
+        assert_eq!(modifier_is_down(0xE0, 0x0004_0000 | 0x0001), Some(true));
+        assert_eq!(modifier_is_down(0xE0, 0x0004_0000 | 0x2000), Some(false));
+        assert_eq!(modifier_is_down(0xE4, 0x0004_0000 | 0x2000), Some(true));
+        assert_eq!(modifier_is_down(0xE4, 0), Some(false));
+
+        // Third-party/remapped keyboard setting only the generic control flag.
+        assert_eq!(modifier_is_down(0xE0, 0x0004_0000), Some(true));
+        assert_eq!(modifier_is_down(0xE0, 0), Some(false));
+        assert_eq!(modifier_is_down(0x04, 0x0004_0000), None);
+    }
 }

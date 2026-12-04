@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -24,3 +25,54 @@ jobs:
         run: cargo test --locked
       - name: Build release
         run: cargo build --release --locked
+      - name: Stage Windows artifacts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
+          Copy-Item target/release/magicinput.exe, target/release/magicinputw.exe, target/release/magicinput-app.exe dist/windows/
+          $dll = Get-ChildItem -Path target/release/build -Filter WebView2Loader.dll -Recurse | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $dll) { throw "WebView2Loader.dll (x64) not found" }
+          Copy-Item $dll.FullName dist/windows/
+      - name: Stage macOS artifacts
+        if: runner.os == 'macOS'
+        run: |
+          APP=dist/MagicInput.app
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          rm -rf dist && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp target/release/magicinput "$APP/Contents/MacOS/magicinput"
+          cp assets/MagicInput.icns "$APP/Contents/Resources/MagicInput.icns"
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleIdentifier</key><string>io.github.magicinput</string>
+            <key>CFBundleName</key><string>MagicInput</string>
+            <key>CFBundleExecutable</key><string>magicinput</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$VERSION</string>
+            <key>CFBundleVersion</key><string>$VERSION</string>
+            <key>LSMinimumSystemVersion</key><string>13.0</string>
+            <key>LSUIElement</key><true/>
+            <key>LSAppNapIsDisabled</key><true/>
+            <key>CFBundleIconFile</key><string>MagicInput</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          codesign --force --sign - "$APP"
+          cp target/release/magicinput dist/magicinput
+          tar -czf dist/magicinput-macos.tar.gz -C dist MagicInput.app magicinput
+      - name: Upload Windows artifacts
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: magicinput-windows
+          path: dist/windows/
+      - name: Upload macOS artifacts
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: magicinput-macos
+          path: dist/magicinput-macos.tar.gz

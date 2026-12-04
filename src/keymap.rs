@@ -73,6 +73,9 @@ pub fn is_ctrl(hid: u16) -> bool {
 pub fn is_alt(hid: u16) -> bool {
     hid == 0xE2 || hid == 0xE6
 }
+pub fn is_modifier(hid: u16) -> bool {
+    (0xE0..=0xE7).contains(&hid)
+}
 
 /// Swap Ctrl <-> Cmd/Win so Mac-style shortcuts (Cmd+C) do the native thing on Windows and vice versa.
 pub fn swap_ctrl_gui(hid: u16) -> u16 {
@@ -118,5 +121,15 @@ mod tests {
         assert_eq!(mac_from_hid(hid_from_win(0x1E).unwrap()), Some(0x00)); // a
         assert_eq!(hid_from_win(0xE036), Some(0xE5)); // right shift reported as extended
         assert_eq!(mac_from_hid(hid_from_win(0xE05B).unwrap()), Some(0x37)); // win -> cmd
+    }
+
+    #[test]
+    fn modifier_range() {
+        for hid in 0xE0..=0xE7 {
+            assert!(is_modifier(hid), "expected modifier {hid:#x}");
+        }
+        for hid in [0x04, 0x29, 0x39, 0xDF, 0xE8] {
+            assert!(!is_modifier(hid), "unexpected modifier {hid:#x}");
+        }
     }
 }

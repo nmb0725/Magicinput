@@ -155,6 +155,8 @@ pub fn run(background: bool) {
     // The current panel has finished loading once (so it can be re-shown as is).
     let mut loaded = false;
     let mut closed_at = std::time::Instant::now() - Duration::from_secs(5);
+    let mut shown_at = std::time::Instant::now() - Duration::from_secs(5);
+    let mut refocused = false;
 
     event_loop.run(move |event, target, flow| {
         *flow = ControlFlow::Wait;
@@ -238,8 +240,12 @@ pub fn run(background: bool) {
                         if let Some((w, wv)) = &win {
                             place(w, anchor, height);
                             w.set_visible(true);
-                            w.set_focus();
+                            #[cfg(windows)]
+                            apply_win_backdrop(w);
+                            focus_panel(w);
                             shown = true;
+                            shown_at = std::time::Instant::now();
+                            refocused = false;
                             #[cfg(target_os = "macos")]
                             {
                                 let own = own_displays(&status::read(), &names);
@@ -301,9 +307,20 @@ pub fn run(background: bool) {
             // Dropping the window frees the web view entirely.
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => win = None,
             // Like a menu: clicking anywhere else closes the panel.
+            // On Windows, ignore brief focus bounces right after opening from the tray/shell,
+            // as well as focus moving into the embedded WebView2 child HWND.
             Event::WindowEvent { event: WindowEvent::Focused(false), .. } if shown => {
-                close_panel(&mut win, &mut shown, tray.is_some());
-                closed_at = std::time::Instant::now();
+                if panel_still_focused(&win) {
+                    // Focus moved to a child HWND (e.g. WebView2) inside this process.
+                } else if cfg!(windows) && shown_at.elapsed() < Duration::from_millis(350) {
+                    if !refocused && let Some((w, _)) = &win {
+                        refocused = true;
+                        focus_panel(w);
+                    }
+                } else {
+                    close_panel(&mut win, &mut shown, tray.is_some());
+                    closed_at = std::time::Instant::now();
+                }
             }
             _ => {}
         }
@@ -319,12 +336,16 @@ pub fn run(background: bool) {
                     place(w, anchor, height);
                     let _ = wv.evaluate_script(&format!("reopen({})", state(&status::read(), login, &names)));
                     w.set_visible(true);
-                    w.set_focus();
+                    #[cfg(windows)]
+                    apply_win_backdrop(w);
+                    focus_panel(w);
                     shown = true;
+                    shown_at = std::time::Instant::now();
+                    refocused = false;
                 }
                 // Still loading: it shows itself once drawn.
                 Some(_) if !shown => {}
-                Some((w, _)) => w.set_focus(),
+                Some((w, _)) => focus_panel(w),
                 None => {
                     shown = false;
                     loaded = false;
@@ -356,7 +377,7 @@ fn open_window(target: &tao::event_loop::EventLoopWindowTarget<UserEvent>, proxy
     #[cfg(windows)]
     let builder = {
         use tao::platform::windows::WindowBuilderExtWindows;
-        builder.with_skip_taskbar(true)
+        builder.with_skip_taskbar(true).with_undecorated_shadow(true)
     };
     let window = builder.build(target).ok()?;
     let p = proxy.clone();
@@ -376,11 +397,96 @@ fn open_window(target: &tao::event_loop::EventLoopWindowTarget<UserEvent>, proxy
         let _ = apply_vibrancy(&window, NSVisualEffectMaterial::Popover, Some(NSVisualEffectState::Active), Some(16.0));
     }
     #[cfg(windows)]
-    {
-        let _ = window_vibrancy::apply_acrylic(&window, None);
-    }
+    apply_win_backdrop(&window);
     let _ = proxy.send_event(UserEvent::Tick);
     Some((window, webview))
+}
+
+#[cfg(windows)]
+fn win_dark_theme() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value = wide("AppsUseLightTheme");
+    let mut data = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    status == 0 && data == 0
+}
+
+#[cfg(windows)]
+fn apply_win_backdrop(w: &Window) {
+    let tint = if win_dark_theme() { (28, 28, 32, 220) } else { (242, 244, 248, 230) };
+    let _ = window_vibrancy::apply_acrylic(w, Some(tint));
+}
+
+#[cfg(windows)]
+fn focus_panel(w: &Window) {
+    use tao::platform::windows::WindowExtWindows;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    };
+
+    let hwnd = w.hwnd() as HWND;
+    unsafe {
+        let fg = GetForegroundWindow();
+        let my_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.is_null() { GetWindowThreadProcessId(fg, std::ptr::null_mut()) } else { 0 };
+        let attached = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(fg_tid, my_tid, 1) != 0;
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        if attached {
+            AttachThreadInput(fg_tid, my_tid, 0);
+        }
+    }
+    w.set_focus();
+}
+
+#[cfg(not(windows))]
+fn focus_panel(w: &Window) {
+    w.set_focus();
+}
+
+#[cfg(windows)]
+fn panel_still_focused(win: &Option<(Window, WebView)>) -> bool {
+    use tao::platform::windows::WindowExtWindows;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsChild};
+
+    let Some((w, _)) = win else { return false };
+    let panel = w.hwnd() as HWND;
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        if fg == panel || IsChild(panel, fg) != 0 {
+            return true;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        pid == GetCurrentProcessId()
+    }
+}
+
+#[cfg(not(windows))]
+fn panel_still_focused(_win: &Option<(Window, WebView)>) -> bool {
+    false
 }
 
 /// Hide the panel. With the icon on it's kept for next time (opens instantly); otherwise it's
@@ -421,6 +527,7 @@ fn place(w: &Window, anchor: Option<tray_icon::Rect>, height: f64) {
         None => (mx + mw - PANEL_W - 12.0, my + mh - height - 60.0),
     };
     let x = x.clamp(mx + 8.0, mx + mw - PANEL_W - 8.0);
+    let y = y.clamp(my + 8.0, (my + mh - height - 8.0).max(my + 8.0));
     w.set_outer_position(LogicalPosition::new(x, y));
 }
 

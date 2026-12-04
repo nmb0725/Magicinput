@@ -195,11 +195,15 @@ impl Core {
                     LocalEvent::Button { button, down } => self.send(Msg::Button { button, down }),
                     LocalEvent::Wheel { dx, dy } => self.send(Msg::Wheel { dx, dy }),
                     LocalEvent::Key { hid, down } => {
-                        if down {
-                            st.forwarded_keys.insert(hid);
+                        let send = if down {
+                            let newly_pressed = st.forwarded_keys.insert(hid);
+                            !(keymap::is_modifier(hid) && !newly_pressed)
+                        } else if !st.forwarded_keys.remove(&hid) {
+                            // Pressed before crossing over: let it come up here.
+                            return false;
                         } else {
-                            st.forwarded_keys.remove(&hid);
-                        }
+                            true
+                        };
                         // Emergency hotkey: Ctrl+Alt+Esc (Control+Option+Esc on a Mac) brings the cursor home.
                         let k = &st.forwarded_keys;
                         if down
@@ -208,14 +212,14 @@ impl Core {
                             && k.iter().any(|h| keymap::is_alt(*h))
                         {
                             info!("Escape hotkey: taking control back");
-                            for h in std::mem::take(&mut st.forwarded_keys) {
-                                self.send(Msg::Key { hid: h, down: false });
-                            }
+                            self.release_forwarded_locked(&mut st);
                             self.send(Msg::Leave { ratio: 0.5 }); // tells the target to let go
                             self.come_home(&mut st, 0.5);
                             return true;
                         }
-                        self.send(Msg::Key { hid, down });
+                        if send {
+                            self.send(Msg::Key { hid, down });
+                        }
                     }
                 }
                 true
@@ -231,12 +235,15 @@ impl Core {
                         }
                     }
                     LocalEvent::Key { hid, down } if st.keys_to_peer => {
-                        if down {
-                            st.forwarded_keys.insert(hid);
+                        let send = if down {
+                            let newly_pressed = st.forwarded_keys.insert(hid);
+                            !(keymap::is_modifier(hid) && !newly_pressed)
                         } else if !st.forwarded_keys.remove(&hid) {
                             // Pressed before the keyboard moved over: let it come up here.
                             return false;
-                        }
+                        } else {
+                            true
+                        };
                         // The escape hotkey also brings the keyboard home.
                         let k = &st.forwarded_keys;
                         if down
@@ -247,7 +254,9 @@ impl Core {
                             self.keyboard_home(&mut st);
                             return true;
                         }
-                        self.send(Msg::Key { hid, down });
+                        if send {
+                            self.send(Msg::Key { hid, down });
+                        }
                         return true;
                     }
                     LocalEvent::Move { x, y, dx, dy } => {
@@ -297,6 +306,9 @@ impl Core {
                             Some(p) => ((geom::along(x, y, side) - p.offset) / p.length).clamp(0.0, 1.0),
                             None => geom::ratio_on_side(&ds, x, y, side),
                         };
+                        if st.keys_to_peer && !st.forwarded_keys.is_empty() {
+                            self.keyboard_home(&mut st);
+                        }
                         self.mode.store(REMOTE, Ordering::SeqCst);
                         st.push = 0.0;
                         st.local_buttons.clear();
@@ -362,7 +374,16 @@ impl Core {
     /// late movement (and anything queued behind it, so clicks land in the right place) is
     /// replayed by `replay_loop` at double speed. On-time input is applied immediately.
     pub fn on_remote(&self, msg: Msg) {
-        if matches!(msg, Msg::Move { .. } | Msg::Button { .. } | Msg::Wheel { .. } | Msg::Key { .. }) {
+        if matches!(
+            msg,
+            Msg::Move { .. }
+                | Msg::Button { .. }
+                | Msg::Wheel { .. }
+                | Msg::Key { .. }
+                | Msg::Enter { .. }
+                | Msg::Leave { .. }
+                | Msg::Focus
+        ) {
             let late = match &msg {
                 Msg::Move { t, .. } => self.lateness_ms(*t) > LATE_MS,
                 _ => false,
@@ -429,8 +450,10 @@ impl Core {
             Msg::Enter { ratio, side: their_side } => {
                 if mode == REMOTE {
                     // Both pushed at once; let theirs win and give ours back.
+                    self.release_forwarded_locked(&mut st);
                     self.come_home(&mut st, 0.5);
                 }
+                self.release_injected(&mut st);
                 // Leaving their right edge means arriving at our left edge.
                 let side = their_side.opposite();
                 st.active_side = side;
@@ -716,17 +739,34 @@ impl Core {
         });
     }
 
-    /// Stop sending our keyboard to the other computer (releasing any keys held there).
-    fn keyboard_home(&self, st: &mut State) {
-        for h in std::mem::take(&mut st.forwarded_keys) {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// Release all keys we told the other computer were held (e.g. if the input tap was reset).
+    pub fn release_forwarded(&self) {
+        let mut st = self.st.lock().unwrap();
+        if !st.forwarded_keys.is_empty() {
+            self.release_forwarded_locked(&mut st);
+        }
+    }
+
+    fn release_forwarded_locked(&self, st: &mut State) {
+        let (mods, keys): (Vec<u16>, Vec<u16>) =
+            std::mem::take(&mut st.forwarded_keys).into_iter().partition(|&h| keymap::is_modifier(h));
+        for h in keys.into_iter().chain(mods) {
             self.send(Msg::Key { hid: h, down: false });
         }
+    }
+
+    /// Stop sending our keyboard to the other computer (releasing any keys held there).
+    fn keyboard_home(&self, st: &mut State) {
+        self.release_forwarded_locked(st);
         st.keys_to_peer = false;
         info!("Keyboard back on this computer");
     }
 
     fn release_injected(&self, st: &mut State) {
-        for hid in std::mem::take(&mut st.injected_keys) {
+        let (mods, keys): (Vec<u16>, Vec<u16>) =
+            std::mem::take(&mut st.injected_keys).into_iter().partition(|&h| keymap::is_modifier(h));
+        for hid in keys.into_iter().chain(mods) {
             platform::inject_key(hid, false);
         }
         for b in std::mem::take(&mut st.injected_buttons) {
@@ -831,5 +871,55 @@ mod tests {
         let (core, rx) = connected(true);
         core.on_local_input(LocalEvent::Button { button: Button::Left, down: true });
         assert!(rx.try_recv().is_err(), "each keyboard stays on its own computer");
+    }
+
+    #[test]
+    fn remote_does_not_swallow_keyup_from_before_crossing() {
+        let (core, rx) = connected(true);
+        core.mode.store(REMOTE, Ordering::SeqCst);
+        let swallowed = core.on_local_input(LocalEvent::Key { hid: 0xE0, down: false });
+        assert!(!swallowed, "KeyUp for a key pressed before crossing must reach the local OS");
+        assert!(rx.try_recv().is_err(), "must not forward spurious KeyUp to peer");
+    }
+
+    #[test]
+    fn remote_dedups_modifier_auto_repeat_and_releases() {
+        let (core, rx) = connected(true);
+        core.mode.store(REMOTE, Ordering::SeqCst);
+        assert!(core.on_local_input(LocalEvent::Key { hid: 0xE0, down: true }));
+        assert!(core.on_local_input(LocalEvent::Key { hid: 0xE0, down: true }));
+        assert!(core.on_local_input(LocalEvent::Key { hid: 0xE0, down: false }));
+        let msgs: Vec<Msg> = rx.try_iter().collect();
+        assert_eq!(msgs, vec![Msg::Key { hid: 0xE0, down: true }, Msg::Key { hid: 0xE0, down: false }]);
+    }
+
+    #[test]
+    fn release_forwarded_clears_stuck_modifiers() {
+        let (core, rx) = connected(true);
+        core.mode.store(REMOTE, Ordering::SeqCst);
+        assert!(core.on_local_input(LocalEvent::Key { hid: 0xE0, down: true }));
+        assert!(core.on_local_input(LocalEvent::Key { hid: 0xE2, down: true }));
+        while rx.try_recv().is_ok() {}
+        core.release_forwarded();
+        let mut released: Vec<u16> = rx
+            .try_iter()
+            .filter_map(|m| match m {
+                Msg::Key { hid, down: false } => Some(hid),
+                _ => None,
+            })
+            .collect();
+        released.sort();
+        assert_eq!(released, vec![0xE0, 0xE2]);
+        assert!(!core.on_local_input(LocalEvent::Key { hid: 0xE0, down: false }));
+    }
+
+    #[test]
+    fn on_remote_orders_leave_behind_queued_key_events() {
+        let (core, _rx) = connected(true);
+        core.replay.lock().unwrap().busy = true;
+        core.on_remote(Msg::Key { hid: 0xE0, down: false });
+        core.on_remote(Msg::Leave { ratio: 0.5 });
+        let items: Vec<Msg> = core.replay.lock().unwrap().items.iter().cloned().collect();
+        assert_eq!(items, vec![Msg::Key { hid: 0xE0, down: false }, Msg::Leave { ratio: 0.5 }]);
     }
 }
