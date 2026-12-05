@@ -78,6 +78,7 @@ unsafe extern "C" {
     fn CGDisplayMirrorsDisplay(display: u32) -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGDisplayIsMain(display: u32) -> u32;
+    fn CGDisplayIsAsleep(display: u32) -> u32;
     fn CGBeginDisplayConfiguration(config: *mut Ref) -> i32;
     fn CGConfigureDisplayOrigin(config: Ref, display: u32, x: i32, y: i32) -> i32;
     fn CGCompleteDisplayConfiguration(config: Ref, option: u32) -> i32;
@@ -383,6 +384,18 @@ pub fn displays() -> Vec<Rect> {
             Some(Rect { x: b.origin.x, y: b.origin.y, w: b.size.width, h: b.size.height })
         })
         .collect()
+}
+
+/// True when all displays are asleep or unavailable (cannot show a cursor).
+pub fn displays_asleep() -> bool {
+    unsafe {
+        let mut ids = [0u32; 16];
+        let mut n = 0u32;
+        if CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut n) != 0 || n == 0 {
+            return true;
+        }
+        ids[..n as usize].iter().all(|&id| CGDisplayIsAsleep(id) != 0)
+    }
 }
 
 pub fn warp(x: f64, y: f64) {

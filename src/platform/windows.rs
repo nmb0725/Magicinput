@@ -175,6 +175,11 @@ pub fn displays() -> Vec<Rect> {
     out
 }
 
+/// True when all displays are asleep or unavailable.
+pub fn displays_asleep() -> bool {
+    false
+}
+
 pub fn warp(x: f64, y: f64) {
     unsafe {
         SetCursorPos(x as i32, y as i32);

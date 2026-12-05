@@ -448,30 +448,7 @@ impl Core {
         let mode = self.mode.load(Ordering::SeqCst);
         match msg {
             Msg::Enter { ratio, side: their_side } => {
-                if mode == REMOTE {
-                    // Both pushed at once; let theirs win and give ours back.
-                    self.release_forwarded_locked(&mut st);
-                    self.come_home(&mut st, 0.5);
-                }
-                self.release_injected(&mut st);
-                // Leaving their right edge means arriving at our left edge.
-                let side = their_side.opposite();
-                st.active_side = side;
-                let ds = self.displays(&mut st);
-                let p = geom::entry_point(&ds, side, ratio, 1.0);
-                platform::warp(p.0, p.1);
-                st.cur = p;
-                st.last_switch = Instant::now();
-                st.push = 0.0;
-                st.local_buttons.clear();
-                st.local_motion = 0.0;
-                if st.keys_to_peer {
-                    self.keyboard_home(&mut st);
-                }
-                st.keyboard_claimed = false;
-                self.mode.store(CONTROLLED, Ordering::SeqCst);
-                let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
-                info!("← {name} is controlling this computer");
+                self.handle_enter(&mut st, mode, ratio, their_side, platform::displays_asleep());
             }
             Msg::Leave { ratio } => match mode {
                 REMOTE => {
@@ -788,6 +765,40 @@ impl Core {
         st.displays.clone()
     }
 
+    fn handle_enter(&self, st: &mut State, mode: u8, ratio: f64, their_side: Side, displays_asleep: bool) {
+        if mode == REMOTE {
+            // Both pushed at once; let theirs win and give ours back.
+            self.release_forwarded_locked(st);
+            self.come_home(st, 0.5);
+        }
+        self.release_injected(st);
+        if st.keys_to_peer {
+            self.keyboard_home(st);
+        }
+        st.local_buttons.clear();
+        st.local_motion = 0.0;
+        st.keyboard_claimed = false;
+        if displays_asleep {
+            self.mode.store(LOCAL, Ordering::SeqCst);
+            st.last_switch = Instant::now();
+            self.send(Msg::Leave { ratio });
+            info!("Ignoring enter while displays are asleep");
+            return;
+        }
+        // Leaving their right edge means arriving at our left edge.
+        let side = their_side.opposite();
+        st.active_side = side;
+        let ds = self.displays(st);
+        let p = geom::entry_point(&ds, side, ratio, 1.0);
+        platform::warp(p.0, p.1);
+        st.cur = p;
+        st.last_switch = Instant::now();
+        st.push = 0.0;
+        self.mode.store(CONTROLLED, Ordering::SeqCst);
+        let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        info!("← {name} is controlling this computer");
+    }
+
     /// Send our clipboard text to the other computer if it changed. Runs off the input thread
     /// because reading the clipboard can block.
     fn share_clipboard(&self) {
@@ -946,5 +957,16 @@ mod tests {
         core.apply(Msg::Move { dx: -5.0, dy: 0.0, t: 0 });
         assert_eq!(core.mode.load(Ordering::SeqCst), LOCAL);
         assert!(matches!(rx.try_recv(), Ok(Msg::Leave { .. })));
+    }
+
+    #[test]
+    fn rejects_enter_and_bounces_back_when_displays_asleep() {
+        let (core, rx) = connected(true);
+        {
+            let mut st = core.st.lock().unwrap();
+            core.handle_enter(&mut st, LOCAL, 0.35, Side::Right, true);
+        }
+        assert_eq!(core.mode.load(Ordering::SeqCst), LOCAL);
+        assert!(matches!(rx.try_recv(), Ok(Msg::Leave { ratio }) if (ratio - 0.35).abs() < 1e-9));
     }
 }
