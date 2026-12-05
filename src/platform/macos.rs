@@ -74,6 +74,8 @@ unsafe extern "C" {
     fn CGDisplayHideCursor(display: u32) -> i32;
     fn CGDisplayShowCursor(display: u32) -> i32;
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+    fn CGGetOnlineDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+    fn CGDisplayMirrorsDisplay(display: u32) -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGDisplayIsMain(display: u32) -> u32;
     fn CGBeginDisplayConfiguration(config: *mut Ref) -> i32;
@@ -317,20 +319,38 @@ pub fn pointer_scale() -> f64 {
     1.0
 }
 
-/// Displays with their ids, and whether each is the main one (the one with the menu bar).
-pub fn display_list() -> Vec<(u32, Rect, bool)> {
+/// Active displays, falling back to online non-mirrored displays when all screens are asleep.
+fn display_ids() -> Vec<u32> {
     unsafe {
         let mut ids = [0u32; 16];
         let mut n = 0u32;
-        CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut n);
-        ids[..n as usize]
-            .iter()
-            .map(|&id| {
-                let b = CGDisplayBounds(id);
-                (id, Rect { x: b.origin.x, y: b.origin.y, w: b.size.width, h: b.size.height }, CGDisplayIsMain(id) != 0)
-            })
-            .collect()
+        if CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut n) == 0 && n > 0 {
+            return ids[..n as usize].to_vec();
+        }
+        n = 0;
+        if CGGetOnlineDisplayList(16, ids.as_mut_ptr(), &mut n) == 0 && n > 0 {
+            return ids[..n as usize]
+                .iter()
+                .copied()
+                .filter(|&id| CGDisplayMirrorsDisplay(id) == 0)
+                .collect();
+        }
+        Vec::new()
     }
+}
+
+/// Displays with their ids, and whether each is the main one (the one with the menu bar).
+pub fn display_list() -> Vec<(u32, Rect, bool)> {
+    display_ids()
+        .into_iter()
+        .filter_map(|id| unsafe {
+            let b = CGDisplayBounds(id);
+            if b.size.width < 1.0 || b.size.height < 1.0 {
+                return None;
+            }
+            Some((id, Rect { x: b.origin.x, y: b.origin.y, w: b.size.width, h: b.size.height }, CGDisplayIsMain(id) != 0))
+        })
+        .collect()
 }
 
 /// Move a display in the arrangement, like dragging it in System Settings → Displays.
@@ -353,18 +373,16 @@ pub fn move_display(id: u32, x: f64, y: f64) -> Result<(), String> {
 }
 
 pub fn displays() -> Vec<Rect> {
-    unsafe {
-        let mut ids = [0u32; 16];
-        let mut n = 0u32;
-        CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut n);
-        ids[..n as usize]
-            .iter()
-            .map(|&id| {
-                let b = CGDisplayBounds(id);
-                Rect { x: b.origin.x, y: b.origin.y, w: b.size.width, h: b.size.height }
-            })
-            .collect()
-    }
+    display_ids()
+        .into_iter()
+        .filter_map(|id| unsafe {
+            let b = CGDisplayBounds(id);
+            if b.size.width < 1.0 || b.size.height < 1.0 {
+                return None;
+            }
+            Some(Rect { x: b.origin.x, y: b.origin.y, w: b.size.width, h: b.size.height })
+        })
+        .collect()
 }
 
 pub fn warp(x: f64, y: f64) {

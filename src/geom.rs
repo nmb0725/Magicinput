@@ -195,7 +195,17 @@ pub fn step(ds: &[Rect], cur: (f64, f64), p: (f64, f64), side: Side) -> Option<(
     if in_any(ds, p.0, p.1) {
         return Some(p);
     }
-    let Some(d) = display_for(ds, cur.0, cur.1) else { return Some(cur) };
+    let Some(d) = display_for(ds, cur.0, cur.1) else {
+        // No display geometry available (e.g. displays asleep/disconnected): allow leaving
+        // back through `side` so the cursor cannot get trapped.
+        let leaving = match side {
+            Side::Left => p.0 < cur.0,
+            Side::Right => p.0 > cur.0,
+            Side::Top => p.1 < cur.1,
+            Side::Bottom => p.1 > cur.1,
+        };
+        return if leaving { None } else { Some(cur) };
+    };
     let (cx, cy) = d.clamp(p.0, p.1);
     let leaving = match side {
         Side::Left => p.0 < d.x && !in_any(ds, p.0, cy),
@@ -280,5 +290,19 @@ mod tests {
         // Hitting a different edge just clamps.
         assert_eq!(step(&ds, (5.0, 2.0), (5.0, -4.0), Side::Left), Some((5.0, 0.0)));
         assert_eq!(step(&ds, (1915.0, 5.0), (1925.0, 5.0), Side::Left), Some((1919.0, 5.0)));
+    }
+
+    #[test]
+    fn step_allows_leaving_when_no_displays_reported() {
+        let ds: [Rect; 0] = [];
+        let cur = (0.0, 0.0);
+        assert_eq!(step(&ds, cur, (-1.0, 0.0), Side::Left), None);
+        assert_eq!(step(&ds, cur, (1.0, 0.0), Side::Left), Some(cur));
+        assert_eq!(step(&ds, cur, (1.0, 0.0), Side::Right), None);
+        assert_eq!(step(&ds, cur, (-1.0, 0.0), Side::Right), Some(cur));
+        assert_eq!(step(&ds, cur, (0.0, -1.0), Side::Top), None);
+        assert_eq!(step(&ds, cur, (0.0, 1.0), Side::Top), Some(cur));
+        assert_eq!(step(&ds, cur, (0.0, 1.0), Side::Bottom), None);
+        assert_eq!(step(&ds, cur, (0.0, -1.0), Side::Bottom), Some(cur));
     }
 }

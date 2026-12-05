@@ -492,8 +492,10 @@ impl Core {
                 let ds = self.displays(&mut st);
                 let cur = st.cur;
                 let p = (cur.0 + dx, cur.1 + dy);
-                // Leave only where the screens touch in the arrangement.
-                let touches = st.placement.is_none_or(|pl| pl.side != side || pl.contains(geom::along(cur.0, cur.1, side)));
+                // Leave only where the screens touch in the arrangement (always allow leaving if no
+                // display geometry is available, so the cursor cannot get trapped).
+                let touches = ds.is_empty()
+                    || st.placement.is_none_or(|pl| pl.side != side || pl.contains(geom::along(cur.0, cur.1, side)));
                 let step = match geom::step(&ds, cur, p, side) {
                     None if !touches => Some(geom::clamp_near(&ds, cur, p)),
                     s => s,
@@ -775,8 +777,12 @@ impl Core {
     }
 
     fn displays(&self, st: &mut State) -> Vec<Rect> {
-        if st.displays.is_empty() || st.displays_at.elapsed() > Duration::from_secs(2) {
-            st.displays = platform::displays();
+        if st.displays_at.elapsed() > Duration::from_secs(2) {
+            let fresh = platform::displays();
+            // Keep the last known geometry if all displays temporarily vanish (e.g. display sleep).
+            if !fresh.is_empty() {
+                st.displays = fresh;
+            }
             st.displays_at = Instant::now();
         }
         st.displays.clone()
@@ -921,5 +927,24 @@ mod tests {
         core.on_remote(Msg::Leave { ratio: 0.5 });
         let items: Vec<Msg> = core.replay.lock().unwrap().items.iter().cloned().collect();
         assert_eq!(items, vec![Msg::Key { hid: 0xE0, down: false }, Msg::Leave { ratio: 0.5 }]);
+    }
+
+    #[test]
+    fn controlled_can_leave_with_empty_displays_and_offset_placement() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let core = Core::new(Config { clipboard: false, ..Config::default() }, tx);
+        core.on_connect(Peer { name: "PC".into(), os: Os::Windows, side_hint: None, screens: vec![], layout: None, layout_time: 0 });
+        {
+            let mut st = core.st.lock().unwrap();
+            st.displays.clear();
+            st.displays_at = Instant::now();
+            st.placement = Some(geom::Placement { side: Side::Left, offset: 200.0, length: 800.0 });
+            st.active_side = Side::Left;
+            st.cur = (0.0, 0.0);
+        }
+        core.mode.store(CONTROLLED, Ordering::SeqCst);
+        core.apply(Msg::Move { dx: -5.0, dy: 0.0, t: 0 });
+        assert_eq!(core.mode.load(Ordering::SeqCst), LOCAL);
+        assert!(matches!(rx.try_recv(), Ok(Msg::Leave { .. })));
     }
 }
