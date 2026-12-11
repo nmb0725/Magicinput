@@ -206,7 +206,7 @@ pub fn run(background: bool) {
                 if let Some(t) = &tray {
                     t.status.set_text(status_line(&st));
                 }
-                if let Some((_, wv)) = &win {
+                if (shown || !loaded) && let Some((_, wv)) = &win {
                     names = monitor_names(target);
                     let _ = wv.evaluate_script(&format!("render({})", state(&st, login, &names)));
                 }
@@ -334,6 +334,7 @@ pub fn run(background: bool) {
                 // Kept from last time (icon mode): attach it again and replay the entrance.
                 Some((w, wv)) if loaded && !w.is_visible() => {
                     place(w, anchor, height);
+                    names = monitor_names(target);
                     let _ = wv.evaluate_script(&format!("reopen({})", state(&status::read(), login, &names)));
                     w.set_visible(true);
                     #[cfg(windows)]

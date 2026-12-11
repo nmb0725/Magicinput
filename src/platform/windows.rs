@@ -223,7 +223,9 @@ fn hide_cursor() {
         let module = GetModuleHandleW(null());
         for id in CURSOR_IDS {
             let c = CreateCursor(module, 0, 0, 32, 32, and_mask.as_ptr().cast(), xor_mask.as_ptr().cast());
-            SetSystemCursor(c, id);
+            if !c.is_null() && SetSystemCursor(c, id) == 0 {
+                DestroyCursor(c);
+            }
         }
     }
 }
