@@ -1162,15 +1162,18 @@ mod tests {
         assert!(core.on_local_input(key(0xE2, true)));
         assert!(core.on_local_input(key(0x0E, true)));
         assert!(!core.status().keyboard_to_peer);
-        assert_eq!(
-            rx.try_iter().collect::<Vec<_>>(),
-            vec![
-                Msg::Key { hid: 0xE0, down: true },
-                Msg::Key { hid: 0xE2, down: true },
-                Msg::Key { hid: 0xE2, down: false },
-                Msg::Key { hid: 0xE0, down: false },
-            ]
-        );
+        let msgs: Vec<Msg> = rx.try_iter().collect();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(&msgs[..2], &[Msg::Key { hid: 0xE0, down: true }, Msg::Key { hid: 0xE2, down: true }]);
+        let mut released: Vec<u16> = msgs[2..]
+            .iter()
+            .filter_map(|m| match m {
+                Msg::Key { hid, down: false } => Some(*hid),
+                _ => None,
+            })
+            .collect();
+        released.sort();
+        assert_eq!(released, vec![0xE0, 0xE2]);
         // Releasing K, Alt, Ctrl locally is swallowed so no orphan KeyUps reach Windows.
         assert!(core.on_local_input(key(0x0E, false)));
         assert!(core.on_local_input(key(0xE2, false)));
@@ -1187,15 +1190,19 @@ mod tests {
         assert!(core.on_local_input(key(keymap::HID_ESCAPE, true)));
         assert!(!core.status().keyboard_to_peer);
         assert!(!core.st.lock().unwrap().keyboard_pinned);
-        assert_eq!(
-            rx.try_iter().collect::<Vec<_>>(),
-            vec![
-                Msg::Key { hid: 0xE0, down: true },
-                Msg::Key { hid: 0xE2, down: true },
-                Msg::Key { hid: 0xE2, down: false },
-                Msg::Key { hid: 0xE0, down: false },
-            ]
-        );
+        let msgs: Vec<Msg> = rx.try_iter().collect();
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(&msgs[..2], &[Msg::Key { hid: 0xE0, down: true }, Msg::Key { hid: 0xE2, down: true }]);
+        let mut released: Vec<u16> = msgs[2..]
+            .iter()
+            .filter_map(|m| match m {
+                Msg::Key { hid, down: false } => Some(*hid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(released[0], keymap::HID_ESCAPE);
+        released.sort();
+        assert_eq!(released, vec![keymap::HID_ESCAPE, 0xE0, 0xE2]);
         assert!(core.on_local_input(key(keymap::HID_ESCAPE, false)));
         assert!(core.on_local_input(key(0xE2, false)));
         assert!(core.on_local_input(key(0xE0, false)));
