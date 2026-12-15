@@ -4,6 +4,7 @@
 mod airdrop;
 mod config;
 mod core;
+mod files;
 mod geom;
 mod keymap;
 mod license;
@@ -62,6 +63,8 @@ enum Cmd {
     },
     /// Stop starting magicinput at login
     Uninstall,
+    /// Stop MagicInput (both the background service and tray icon)
+    Quit,
     /// Show the business license, or activate a license key from your download page
     License { key: Option<String> },
 }
@@ -137,6 +140,11 @@ pub fn main_with(settings: fn(bool)) {
             Ok(m) => println!("{m}"),
             Err(e) => exit(&e),
         },
+        Cmd::Quit => {
+            ui::notify_exit();
+            service::quit();
+            println!("Stopped MagicInput.");
+        }
     }
 }
 
@@ -185,17 +193,24 @@ fn run(mut cfg: Config) {
         default_hook(info);
     }));
 
+    service::clear_quit_signal();
     if let Err(e) = platform::init() {
         exit(&e);
     }
 
     let (tx, rx) = crossbeam_channel::unbounded();
     let core = platform::install_core(core::Core::new(cfg.clone(), tx));
+    let (file_tx, file_rx) = crossbeam_channel::unbounded();
+    core.set_file_trigger(file_tx);
     std::thread::spawn(|| platform::core().replay_loop());
     let net = match net::start(cfg.clone(), core, rx) {
         Ok(n) => n,
         Err(e) => exit(&e.to_string()),
     };
+    {
+        let net = net.clone();
+        std::thread::spawn(move || files::watch_clipboard_sends(core, net, file_rx));
+    }
     std::thread::spawn(|| status::publish_loop(platform::core()));
     #[cfg(target_os = "macos")]
     {
@@ -224,8 +239,20 @@ fn run(mut cfg: Config) {
 fn watch_config(core: &'static core::Core, net: std::sync::Arc<net::Net>) {
     let modified = || std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok();
     let mut last = modified();
+    let mut ticks = 0u8;
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if service::take_quit_signal() {
+            log::info!("Quit requested: stopping MagicInput");
+            core.on_disconnect();
+            platform::cleanup();
+            status::clear();
+            std::process::exit(0);
+        }
+        ticks = (ticks + 1) % 5;
+        if ticks != 0 {
+            continue;
+        }
         let now = modified();
         if now == last {
             continue;

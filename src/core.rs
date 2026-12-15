@@ -33,6 +33,58 @@ const TAKE_OVER_MOTION: f64 = 24.0;
 /// In auto mode (no side configured) you have to push this far past the edge, so brushing
 /// against it doesn't switch computers.
 const AUTO_PUSH: f64 = 120.0;
+/// Maximum interval between consecutive `Ctrl+C` / `Cmd+C` taps to trigger file transfer.
+const COPY_TAP_GAP: Duration = Duration::from_millis(500);
+/// Minimum cooldown after triggering a clipboard file send before another can start.
+const COPY_TRIGGER_COOLDOWN: Duration = Duration::from_millis(1500);
+
+struct CopyTaps {
+    count: u8,
+    last_at: Instant,
+    seq_before: Option<u64>,
+    last_triggered: Instant,
+}
+
+impl CopyTaps {
+    fn new(long_ago: Instant) -> Self {
+        Self { count: 0, last_at: long_ago, seq_before: None, last_triggered: long_ago }
+    }
+
+    fn reset(&mut self) {
+        self.count = 0;
+        self.seq_before = None;
+    }
+
+    fn on_copy(&mut self, now: Instant, current_seq: impl FnOnce() -> Option<u64>) -> Option<Option<u64>> {
+        if now.saturating_duration_since(self.last_triggered) < COPY_TRIGGER_COOLDOWN {
+            self.reset();
+            return None;
+        }
+        if self.count == 0 || now.saturating_duration_since(self.last_at) > COPY_TAP_GAP {
+            self.count = 1;
+            self.last_at = now;
+            self.seq_before = current_seq();
+            return None;
+        }
+        self.count += 1;
+        self.last_at = now;
+        if self.count >= 3 {
+            let seq_before = self.seq_before.take();
+            self.count = 0;
+            self.last_triggered = now;
+            return Some(seq_before);
+        }
+        None
+    }
+}
+
+fn is_copy_mods(mods: keymap::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        mods.meta && !mods.ctrl && !mods.alt && !mods.shift
+    } else {
+        mods.ctrl && !mods.meta && !mods.alt && !mods.shift
+    }
+}
 
 /// Input captured from this computer's own keyboard and mouse.
 #[derive(Debug, Clone, Copy)]
@@ -83,6 +135,10 @@ struct State {
     hotkey_down: bool,
     /// KeyUps to swallow locally after a hotkey or escape took control back.
     swallow_ups: HashSet<u16>,
+    /// Whether `HID_C` is currently held locally (suppresses auto-repeat from counting as taps).
+    copy_key_down: bool,
+    /// Tracks consecutive `Ctrl+C` / `Cmd+C` taps for triggering clipboard file transfer.
+    copy_taps: CopyTaps,
     /// We were clicked last and told the other computer, so its keyboard types here.
     keyboard_claimed: bool,
     /// Keys and buttons we injected (target side), released when control leaves.
@@ -113,6 +169,7 @@ pub struct Core {
     cfg: RwLock<Config>,
     mode: AtomicU8,
     out: Sender<Msg>,
+    file_trigger: Mutex<Option<Sender<Option<u64>>>>,
     st: Mutex<State>,
     start: Instant,
     delay: Mutex<Delay>,
@@ -129,6 +186,7 @@ impl Core {
             cfg: RwLock::new(cfg),
             mode: AtomicU8::new(LOCAL),
             out,
+            file_trigger: Mutex::new(None),
             start: Instant::now(),
             delay: Mutex::new(Delay { min_cur: i64::MAX, min_prev: i64::MAX, window_start: Instant::now() }),
             replay: Mutex::new(Replay { items: VecDeque::new(), busy: false }),
@@ -150,6 +208,8 @@ impl Core {
                 keyboard_pinned: false,
                 hotkey_down: false,
                 swallow_ups: HashSet::new(),
+                copy_key_down: false,
+                copy_taps: CopyTaps::new(long_ago),
                 keyboard_claimed: false,
                 injected_keys: HashSet::new(),
                 injected_buttons: HashSet::new(),
@@ -184,6 +244,76 @@ impl Core {
     /// The kind of computer on the other end, while connected.
     pub fn peer_os(&self) -> Option<Os> {
         self.st.lock().unwrap().peer.as_ref().map(|p| p.os)
+    }
+
+    pub fn set_file_trigger(&self, tx: Sender<Option<u64>>) {
+        *self.file_trigger.lock().unwrap() = Some(tx);
+    }
+
+    pub fn clipboard_file_max_mb(&self) -> u64 {
+        self.cfg.read().unwrap().clipboard_file_max_mb
+    }
+
+    pub fn clear_last_clipboard(&self) {
+        self.st.lock().unwrap().last_clipboard = None;
+    }
+
+    fn trigger_file_send(&self, seq_before: Option<u64>) {
+        if let Some(tx) = self.file_trigger.lock().unwrap().as_ref() {
+            let _ = tx.send(seq_before);
+        }
+    }
+
+    fn observe_copy_tap(
+        &self,
+        st: &mut State,
+        hid: u16,
+        down: bool,
+        newly_pressed: bool,
+        mods: keymap::Modifiers,
+    ) -> Option<Option<u64>> {
+        if !down {
+            return None;
+        }
+        if st.peer.is_none() || self.cfg.read().unwrap().clipboard_file_max_mb == 0 {
+            st.copy_taps.reset();
+            return None;
+        }
+        if hid == keymap::HID_C {
+            if !newly_pressed {
+                return None;
+            }
+            if is_copy_mods(mods) {
+                return st.copy_taps.on_copy(Instant::now(), platform::clipboard_seq);
+            }
+            st.copy_taps.reset();
+            return None;
+        }
+        if !keymap::is_modifier(hid) {
+            st.copy_taps.reset();
+        }
+        None
+    }
+
+    fn handle_remote_key(
+        &self,
+        st: &mut State,
+        hid: u16,
+        down: bool,
+        inject: impl FnOnce(u16, bool),
+    ) -> Option<Option<u64>> {
+        let hid = key_here(hid, self.cfg.read().unwrap().swap_ctrl_cmd, st.peer.as_ref().map(|p| p.os));
+        let newly_pressed = if down {
+            st.injected_keys.insert(hid)
+        } else if !st.injected_keys.remove(&hid) {
+            return None; // never pressed here (pressed before control arrived)
+        } else {
+            false
+        };
+        let mods = keymap::Modifiers::from_hids(&st.injected_keys);
+        let trigger = self.observe_copy_tap(st, hid, down, newly_pressed, mods);
+        inject(hid, down);
+        trigger
     }
 
     fn send(&self, m: Msg) {
@@ -249,6 +379,9 @@ impl Core {
                     }
                     LocalEvent::Key { hid, down, mods } => {
                         if !down {
+                            if hid == keymap::HID_C {
+                                st.copy_key_down = false;
+                            }
                             if st.keyboard_hotkey.is_some_and(|hk| hk.hid == hid) {
                                 st.hotkey_down = false;
                             }
@@ -270,6 +403,7 @@ impl Core {
                             {
                                 st.hotkey_down = true;
                                 st.swallow_ups.insert(hid);
+                                st.copy_taps.reset();
                                 if st.keys_to_peer {
                                     self.keyboard_home(&mut st);
                                 } else {
@@ -310,6 +444,15 @@ impl Core {
                                 self.send(Msg::Key { hid, down });
                             }
                             return true;
+                        }
+                        let newly_pressed = if hid == keymap::HID_C {
+                            if down { !std::mem::replace(&mut st.copy_key_down, true) } else { false }
+                        } else {
+                            down
+                        };
+                        if let Some(seq_before) = self.observe_copy_tap(&mut st, hid, down, newly_pressed, mods) {
+                            drop(st);
+                            self.trigger_file_send(seq_before);
                         }
                     }
                     LocalEvent::Move { x, y, dx, dy } => {
@@ -369,6 +512,8 @@ impl Core {
                         st.keyboard_pinned = false;
                         st.hotkey_down = false;
                         st.swallow_ups.clear();
+                        st.copy_key_down = false;
+                        st.copy_taps.reset();
                         st.keyboard_claimed = false;
                         self.release_injected(&mut st);
                         st.active_side = side;
@@ -567,13 +712,10 @@ impl Core {
                 platform::inject_wheel(dx * s, dy * s);
             }
             Msg::Key { hid, down } if mode == CONTROLLED || mode == LOCAL => {
-                let hid = key_here(hid, self.cfg.read().unwrap().swap_ctrl_cmd, st.peer.as_ref().map(|p| p.os));
-                if down {
-                    st.injected_keys.insert(hid);
-                } else if !st.injected_keys.remove(&hid) {
-                    return; // never pressed here (pressed before control arrived)
+                if let Some(seq_before) = self.handle_remote_key(&mut st, hid, down, platform::inject_key) {
+                    drop(st);
+                    self.trigger_file_send(seq_before);
                 }
-                platform::inject_key(hid, down);
             }
             // MagicInput 0.4 announced its trial status; there's no trial anymore.
             Msg::Access { .. } => {}
@@ -723,6 +865,8 @@ impl Core {
         st.keyboard_pinned = false;
         st.hotkey_down = false;
         st.swallow_ups.clear();
+        st.copy_key_down = false;
+        st.copy_taps.reset();
         st.keyboard_claimed = false;
         st.forwarded_keys.clear();
         match self.mode.load(Ordering::SeqCst) {
@@ -757,6 +901,8 @@ impl Core {
         st.keyboard_pinned = false;
         st.hotkey_down = false;
         st.swallow_ups.clear();
+        st.copy_key_down = false;
+        st.copy_taps.reset();
         st.keyboard_claimed = false;
         platform::grab_end(p.0, p.1);
     }
@@ -813,6 +959,7 @@ impl Core {
         self.release_forwarded_locked(st);
         st.keys_to_peer = false;
         st.keyboard_pinned = false;
+        st.copy_taps.reset();
         info!("Keyboard back on this computer");
     }
 
@@ -855,6 +1002,8 @@ impl Core {
         st.keyboard_pinned = false;
         st.hotkey_down = false;
         st.swallow_ups.clear();
+        st.copy_key_down = false;
+        st.copy_taps.reset();
         if displays_asleep {
             self.mode.store(LOCAL, Ordering::SeqCst);
             st.last_switch = Instant::now();
@@ -884,6 +1033,11 @@ impl Core {
         }
         let Some(core) = platform::try_core() else { return };
         std::thread::spawn(move || {
+            // When the clipboard holds files (e.g. received from the peer, or copied on macOS where
+            // Finder also puts the filename as text), don't overwrite the peer's clipboard with text.
+            if platform::clipboard_files().is_some() {
+                return;
+            }
             let Ok(mut cb) = arboard::Clipboard::new() else { return };
             let Ok(text) = cb.get_text() else { return };
             if text.is_empty() || text.len() > MAX_CLIPBOARD {
@@ -1252,5 +1406,144 @@ mod tests {
         });
         assert!(!core.st.lock().unwrap().keyboard_pinned);
         assert!(!core.status().keyboard_to_peer);
+    }
+
+    #[test]
+    fn copy_taps_triggers_on_three_taps_and_enforces_gap_and_cooldown() {
+        let t0 = Instant::now();
+        let mut taps = CopyTaps::new(t0 - Duration::from_secs(10));
+        let mut seq = 10u64;
+        assert_eq!(taps.on_copy(t0, || Some(seq)), None);
+        seq = 11;
+        assert_eq!(taps.on_copy(t0 + Duration::from_millis(120), || Some(seq)), None);
+        assert_eq!(taps.on_copy(t0 + Duration::from_millis(240), || Some(seq)), Some(Some(10)));
+
+        // Cooldown suppresses immediate extra taps.
+        assert_eq!(taps.on_copy(t0 + Duration::from_millis(400), || Some(12)), None);
+        assert_eq!(taps.on_copy(t0 + Duration::from_millis(600), || Some(12)), None);
+        assert_eq!(taps.on_copy(t0 + Duration::from_millis(800), || Some(12)), None);
+
+        // After cooldown, a gap > COPY_TAP_GAP restarts at tap 1 with a fresh sequence number.
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(taps.on_copy(t1, || Some(20)), None);
+        assert_eq!(taps.on_copy(t1 + Duration::from_millis(200), || Some(21)), None);
+        assert_eq!(taps.on_copy(t1 + Duration::from_millis(800), || Some(22)), None);
+        assert_eq!(taps.on_copy(t1 + Duration::from_millis(950), || Some(23)), None);
+        assert_eq!(taps.on_copy(t1 + Duration::from_millis(1100), || Some(24)), Some(Some(22)));
+    }
+
+    #[test]
+    fn local_triple_copy_triggers_file_send_and_ignores_repeats_and_other_keys() {
+        let copy_mods = || keymap::Modifiers {
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            alt: false,
+            shift: false,
+        };
+        let copy_ev = |down| LocalEvent::Key { hid: keymap::HID_C, down, mods: copy_mods() };
+
+        // Disconnected: never triggers.
+        let (tx_msg, _rx_msg) = crossbeam_channel::unbounded();
+        let solo = Core::new(Config { clipboard: false, ..Config::default() }, tx_msg);
+        let (ftx, frx) = crossbeam_channel::unbounded();
+        solo.set_file_trigger(ftx);
+        for _ in 0..3 {
+            assert!(!solo.on_local_input(copy_ev(true)));
+            assert!(!solo.on_local_input(copy_ev(false)));
+        }
+        assert!(frx.try_recv().is_err());
+
+        // Disabled (clipboard_file_max_mb = 0): never triggers.
+        let (tx_msg, _rx_msg) = crossbeam_channel::unbounded();
+        let disabled = Core::new(Config { clipboard: false, clipboard_file_max_mb: 0, ..Config::default() }, tx_msg);
+        disabled.on_connect(Peer { name: "Mac".into(), os: Os::Mac, side_hint: None, screens: vec![], layout: None, layout_time: 0 });
+        let (ftx, frx) = crossbeam_channel::unbounded();
+        disabled.set_file_trigger(ftx);
+        for _ in 0..3 {
+            assert!(!disabled.on_local_input(copy_ev(true)));
+            assert!(!disabled.on_local_input(copy_ev(false)));
+        }
+        assert!(frx.try_recv().is_err());
+
+        // Connected: ignores auto-repeats, resets on intervening keys or wrong modifiers, and triggers once on 3 real taps.
+        let (core, _rx) = connected_with_hotkey("ScrollLock", true);
+        let (ftx, frx) = crossbeam_channel::unbounded();
+        core.set_file_trigger(ftx);
+
+        // Tap 1 + auto-repeat while held -> counts as 1.
+        assert!(!core.on_local_input(copy_ev(true)));
+        assert!(!core.on_local_input(copy_ev(true)));
+        assert!(!core.on_local_input(copy_ev(false)));
+        // Tap 2.
+        assert!(!core.on_local_input(copy_ev(true)));
+        assert!(!core.on_local_input(copy_ev(false)));
+        assert!(frx.try_recv().is_err());
+
+        // Intervening non-modifier key resets the count.
+        assert!(!core.on_local_input(key(0x04, true)));
+        assert!(!core.on_local_input(key(0x04, false)));
+        assert!(!core.on_local_input(copy_ev(true)));
+        assert!(!core.on_local_input(copy_ev(false)));
+        assert!(frx.try_recv().is_err());
+
+        // Wrong modifier combo (e.g. Ctrl+Shift+C / Cmd+Shift+C) resets the count.
+        let mut wrong_mods = copy_mods();
+        wrong_mods.shift = true;
+        assert!(!core.on_local_input(LocalEvent::Key { hid: keymap::HID_C, down: true, mods: wrong_mods }));
+        assert!(!core.on_local_input(LocalEvent::Key { hid: keymap::HID_C, down: false, mods: wrong_mods }));
+
+        // Three taps (holding modifier across taps) -> triggers once and never swallows keys.
+        assert!(!core.on_local_input(copy_ev(true)));
+        assert!(!core.on_local_input(copy_ev(false)));
+        assert!(!core.on_local_input(copy_ev(true)));
+        assert!(!core.on_local_input(copy_ev(false)));
+        assert!(frx.try_recv().is_err());
+        assert!(!core.on_local_input(copy_ev(true)));
+        assert!(!core.on_local_input(copy_ev(false)));
+        assert!(frx.try_recv().is_ok());
+        assert!(frx.try_recv().is_err());
+
+        // When keyboard is forwarded to peer (ScrollLock), taps forward to peer and never trigger local file send.
+        let (core2, _rx2) = connected_with_hotkey("ScrollLock", true);
+        let (ftx2, frx2) = crossbeam_channel::unbounded();
+        core2.set_file_trigger(ftx2);
+        assert!(core2.on_local_input(key(keymap::HID_SCROLL_LOCK, true)));
+        assert!(core2.on_local_input(key(keymap::HID_SCROLL_LOCK, false)));
+        for _ in 0..3 {
+            assert!(core2.on_local_input(copy_ev(true)));
+            assert!(core2.on_local_input(copy_ev(false)));
+        }
+        assert!(frx2.try_recv().is_err());
+    }
+
+    #[test]
+    fn remote_injected_triple_copy_triggers_file_send() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let core = Core::new(Config { clipboard: false, swap_ctrl_cmd: true, ..Config::default() }, tx);
+        let peer_os = if Os::current() == Os::Mac { Os::Windows } else { Os::Mac };
+        core.on_connect(Peer { name: "Peer".into(), os: peer_os, side_hint: None, screens: vec![], layout: None, layout_time: 0 });
+        let (ftx, frx) = crossbeam_channel::unbounded();
+        core.set_file_trigger(ftx);
+
+        let peer_copy_mod = if peer_os == Os::Windows { 0xE0 } else { 0xE3 };
+        let mut st = core.st.lock().unwrap();
+        assert_eq!(core.handle_remote_key(&mut st, peer_copy_mod, true, |_, _| {}), None);
+        for tap in 0..3 {
+            let trig = core.handle_remote_key(&mut st, keymap::HID_C, true, |_, _| {});
+            if tap < 2 {
+                assert_eq!(trig, None);
+                // Auto-repeat while held does not count as another tap.
+                assert_eq!(core.handle_remote_key(&mut st, keymap::HID_C, true, |_, _| {}), None);
+            } else {
+                assert!(trig.is_some());
+                core.trigger_file_send(trig.unwrap());
+            }
+            assert_eq!(core.handle_remote_key(&mut st, keymap::HID_C, false, |_, _| {}), None);
+        }
+        assert_eq!(core.handle_remote_key(&mut st, peer_copy_mod, false, |_, _| {}), None);
+        drop(st);
+
+        assert!(frx.try_recv().is_ok());
+        assert!(frx.try_recv().is_err());
     }
 }

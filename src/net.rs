@@ -28,10 +28,15 @@ const MAX_FRAME: usize = 65535;
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// File connections wait longer: saving the end of a big file can take a while.
 const FILE_TIMEOUT: Duration = Duration::from_secs(30);
-// Only Macs send files (AirDrops) for now.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 /// File data per message (a frame holds 65535 bytes, minus encryption and message overhead).
 const CHUNK: usize = 60_000;
+/// Maximum gap between consecutive received files to group them in the clipboard and reveal only the first.
+const BATCH_GAP: Duration = Duration::from_millis(800);
+
+struct ReceiveBatch {
+    last_done: std::time::Instant,
+    files: Vec<PathBuf>,
+}
 
 struct Active {
     generation: u64,
@@ -61,6 +66,8 @@ pub struct Net {
     mdns: Mutex<Option<ServiceDaemon>>,
     /// Full name of our current mDNS registration.
     registered: Mutex<Option<String>>,
+    /// Recently received files grouped into one clipboard batch.
+    receive_batch: Mutex<Option<ReceiveBatch>>,
 }
 
 pub fn start(cfg: Config, core: &'static Core, out: Receiver<Msg>) -> Res<Arc<Net>> {
@@ -86,6 +93,7 @@ pub fn start(cfg: Config, core: &'static Core, out: Receiver<Msg>) -> Res<Arc<Ne
         found: Mutex::new(HashMap::new()),
         mdns: Mutex::new(None),
         registered: Mutex::new(None),
+        receive_batch: Mutex::new(None),
     });
 
     let n = net.clone();
@@ -258,7 +266,7 @@ impl Net {
         write_msg(&mut stream, &mut noise, &hello)?;
         let first = read_msg(&mut stream, &mut noise)?;
         if let Msg::Offer { name, size, force, idle_ms } = first {
-            return receive_offer(&mut stream, &mut noise, &name, size, force, idle_ms);
+            return self.receive_offer(&mut stream, &mut noise, &name, size, force, idle_ms);
         }
         let Msg::Hello { id, name, os, version, peer_side, screens, layout, layout_time, .. } = first else {
             return Err("expected hello".into());
@@ -316,7 +324,6 @@ impl Net {
         Ok(())
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     /// Offer a file to the other computer over a connection of its own. `force`: our user is
     /// working on the other computer. Returns whether it took the file and saved all of it.
     pub fn send_file(&self, path: &Path, force: bool) -> Res<bool> {
@@ -485,23 +492,52 @@ fn handshake(stream: &mut TcpStream, psk: &[u8; 32], initiator: bool) -> Res<Tra
     Ok(hs.into_transport_mode()?)
 }
 
-/// The other computer offers a file: take it into Downloads if its user is working here (or
-/// this computer was used more recently), and show it.
-fn receive_offer(stream: &mut TcpStream, noise: &mut TransportState, name: &str, size: u64, force: bool, idle_ms: u64) -> Res<()> {
-    stream.set_read_timeout(Some(FILE_TIMEOUT))?;
-    stream.set_write_timeout(Some(FILE_TIMEOUT))?;
-    let here = crate::platform::idle_ms();
-    let accept = force || here < idle_ms;
-    info!("Offered {name} ({size} bytes): {} (used {here} ms ago here, {idle_ms} ms ago there)", if accept { "taking it" } else { "leaving it there" });
-    let dir = directories::UserDirs::new().and_then(|d| d.download_dir().map(Path::to_path_buf)).ok_or("no Downloads folder")?;
-    if let Some(path) = receive_file(stream, noise, name, size, accept, &dir)? {
-        info!("Saved {}", path.display());
-        crate::platform::reveal(&path);
+fn record_received(
+    batch: &mut Option<ReceiveBatch>,
+    started: std::time::Instant,
+    finished: std::time::Instant,
+    path: PathBuf,
+) -> (Vec<PathBuf>, bool) {
+    let same_batch = batch.as_ref().is_some_and(|b| started.saturating_duration_since(b.last_done) <= BATCH_GAP);
+    if same_batch {
+        let b = batch.as_mut().unwrap();
+        b.files.push(path);
+        b.last_done = finished;
+        (b.files.clone(), false)
+    } else {
+        *batch = Some(ReceiveBatch { last_done: finished, files: vec![path.clone()] });
+        (vec![path], true)
     }
-    Ok(())
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl Net {
+    /// The other computer offers a file: take it into Downloads if its user is working here (or
+    /// this computer was used more recently), copy it to the clipboard, and optionally show it.
+    fn receive_offer(&self, stream: &mut TcpStream, noise: &mut TransportState, name: &str, size: u64, force: bool, idle_ms: u64) -> Res<()> {
+        stream.set_read_timeout(Some(FILE_TIMEOUT))?;
+        stream.set_write_timeout(Some(FILE_TIMEOUT))?;
+        let here = crate::platform::idle_ms();
+        let accept = force || here < idle_ms;
+        info!("Offered {name} ({size} bytes): {} (used {here} ms ago here, {idle_ms} ms ago there)", if accept { "taking it" } else { "leaving it there" });
+        let dir = directories::UserDirs::new().and_then(|d| d.download_dir().map(Path::to_path_buf)).ok_or("no Downloads folder")?;
+        let started = std::time::Instant::now();
+        if let Some(path) = receive_file(stream, noise, name, size, accept, &dir)? {
+            info!("Saved {}", path.display());
+            let finished = std::time::Instant::now();
+            let (clip_files, is_first) = record_received(&mut *self.receive_batch.lock().unwrap(), started, finished, path.clone());
+            if crate::platform::set_clipboard_files(&clip_files) {
+                self.core.clear_last_clipboard();
+            } else {
+                warn!("Could not copy received file(s) to clipboard");
+            }
+            if is_first && self.cfg.read().unwrap().reveal_received_files {
+                crate::platform::reveal(&path);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Sender side of a file connection, after the hello.
 fn offer_file(stream: &mut TcpStream, noise: &mut TransportState, path: &Path, force: bool, idle_ms: u64) -> Res<bool> {
     let mut file = File::open(path)?;
@@ -716,5 +752,27 @@ mod tests {
     fn wrong_code_is_rejected() {
         let (_ra, rb, _a, _b) = pair([1; 32], [2; 32]);
         assert!(rb.is_err());
+    }
+
+    #[test]
+    fn receive_batch_groups_rapid_transfers_even_when_second_file_is_slow() {
+        let mut batch = None;
+        let t0 = std::time::Instant::now();
+        let f1 = PathBuf::from("/tmp/one.bin");
+        let f2 = PathBuf::from("/tmp/two.bin");
+        let f3 = PathBuf::from("/tmp/three.bin");
+
+        let t1_done = t0 + Duration::from_millis(100);
+        assert_eq!(record_received(&mut batch, t0, t1_done, f1.clone()), (vec![f1.clone()], true));
+
+        // Starts 50ms after f1 finished, even though f2 itself takes 5s to transfer.
+        let t2_start = t1_done + Duration::from_millis(50);
+        let t2_done = t2_start + Duration::from_secs(5);
+        assert_eq!(record_received(&mut batch, t2_start, t2_done, f2.clone()), (vec![f1, f2], false));
+
+        // Later transfer outside BATCH_GAP starts a new batch.
+        let t3_start = t2_done + Duration::from_millis(1200);
+        let t3_done = t3_start + Duration::from_millis(50);
+        assert_eq!(record_received(&mut batch, t3_start, t3_done, f3.clone()), (vec![f3], true));
     }
 }

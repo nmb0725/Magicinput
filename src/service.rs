@@ -5,6 +5,71 @@ use std::process::Command;
 #[cfg(target_os = "macos")]
 const LABEL: &str = "io.github.magicinput";
 
+pub fn quit_path() -> std::path::PathBuf {
+    crate::config::Config::path().with_file_name("quit")
+}
+
+pub fn clear_quit_signal() {
+    let _ = std::fs::remove_file(quit_path());
+}
+
+pub fn take_quit_signal() -> bool {
+    let p = quit_path();
+    if p.exists() {
+        let _ = std::fs::remove_file(&p);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn quit() {
+    let was_running = crate::status::read().is_some();
+    let p = quit_path();
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(&p, b"quit");
+    let steps = if was_running { 15 } else { 3 };
+    for _ in 0..steps {
+        if !p.exists() && crate::status::read().is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = std::fs::remove_file(&p);
+    if crate::status::read().is_some() {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = run(Command::new("launchctl").args(["bootout", &format!("{}/{LABEL}", gui_domain())]));
+        }
+        #[cfg(windows)]
+        stop_running();
+        crate::status::clear();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn start_installed() -> Result<(), String> {
+    let domain = gui_domain();
+    if run(Command::new("launchctl").args(["kickstart", &format!("{domain}/{LABEL}")])).is_ok() {
+        return Ok(());
+    }
+    run(Command::new("launchctl").args(["bootstrap", &domain]).arg(plist_path()))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn start_installed() -> Result<(), String> {
+    if packaged() {
+        return install_packaged().map(|_| ());
+    }
+    if run(Command::new("schtasks").args(["/run", "/tn", TASK])).is_ok() {
+        return Ok(());
+    }
+    set_elevated(true)
+}
+
 fn run(cmd: &mut Command) -> Result<String, String> {
     #[cfg(windows)]
     {

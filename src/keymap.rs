@@ -45,6 +45,7 @@ const TABLE: &[(u16, u16, u16)] = &[
     (0xE4, 0x3E, 0xE01D), (0xE5, 0x3C, 0x36), (0xE6, 0x3D, 0xE038), (0xE7, 0x36, 0xE05C), // right ctrl shift alt gui
 ];
 
+pub const HID_C: u16 = 0x06;
 pub const HID_ESCAPE: u16 = 0x29;
 pub const HID_CAPS_LOCK: u16 = 0x39;
 pub const HID_SCROLL_LOCK: u16 = 0x47;

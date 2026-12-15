@@ -156,7 +156,7 @@
     box-shadow: inset 0 0 0 .5px var(--edge); }
   input[type=text]:focus { box-shadow: inset 0 0 0 1.5px var(--accent); }
   input[type=text]::placeholder { color: var(--faint); text-transform: none; letter-spacing: 0; font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
-  footer { text-align: center; color: var(--faint); font-size: 10.5px; padding: 10px 0 0; }
+  footer { text-align: center; color: var(--faint); font-size: 10.5px; padding: 10px 0 0; line-height: 1.6; }
   footer a { color: var(--muted); text-decoration: none; cursor: default; }
   footer a:hover { color: var(--text); }
 </style>
@@ -466,8 +466,11 @@
     // Licensing (footer link and sheet): free for personal use, a key for businesses.
     const plan = { monthly: 'Monthly', yearly: 'Yearly', lifetime: 'Lifetime' }[s.license] || s.license;
     const label = s.license ? 'Business license' : 'Free for personal use';
-    $('escHint').innerHTML = esc((mac ? '⌃⌥Esc' : 'Ctrl+Alt+Esc') + ' brings the pointer home') + ' · <a id="plink">' + esc(label) + '</a>';
+    $('escHint').innerHTML =
+      esc((mac ? '⌃⌥Esc' : 'Ctrl+Alt+Esc') + ' brings the pointer home') +
+      '<br><a id="plink">' + esc(label) + '</a> · <a id="qlink">Quit MagicInput</a>';
     $('plink').onclick = () => licensing(true);
+    $('qlink').onclick = () => send('quit');
     $('pState').textContent = s.license ? 'Business license · ' + plan : 'Free for personal use';
     $('pDesc').textContent = s.license
       ? 'Active on this computer. Thank you for supporting MagicInput.'

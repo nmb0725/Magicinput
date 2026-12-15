@@ -79,6 +79,10 @@ pub struct Config {
     /// Hotkey to toggle sending only this computer's keyboard to the other computer
     /// (e.g. "ScrollLock", "Ctrl+Alt+K", or "" to disable).
     pub keyboard_hotkey: String,
+    /// Maximum total size (MB) of clipboard files sent via triple-tap Ctrl+C / Cmd+C (0 disables).
+    pub clipboard_file_max_mb: u64,
+    /// Open Finder / Explorer to highlight files received from the other computer.
+    pub reveal_received_files: bool,
     /// Where files AirDropped to this Mac go (Mac only).
     pub airdrop: AirDrop,
     /// Arrangement from the settings window; `None` = auto / `peer_side`.
@@ -110,6 +114,8 @@ impl Default for Config {
             keyboard_follows_click: true,
             has_keyboard: false,
             keyboard_hotkey: "ScrollLock".into(),
+            clipboard_file_max_mb: 200,
+            reveal_received_files: true,
             airdrop: AirDrop::Auto,
             layout: None,
             layout_time: 0,
@@ -326,6 +332,21 @@ mod tests {
             let text = toml::to_string_pretty(&c).unwrap();
             let back: Config = toml::from_str(&text).unwrap();
             assert_eq!(back.keyboard_hotkey, hk);
+        }
+    }
+
+    #[test]
+    fn clipboard_file_settings_default_and_roundtrip() {
+        let missing: Config = toml::from_str("").unwrap();
+        assert_eq!(missing.clipboard_file_max_mb, 200);
+        assert!(missing.reveal_received_files);
+
+        for (max_mb, reveal) in [(0, false), (50, true)] {
+            let c = Config { clipboard_file_max_mb: max_mb, reveal_received_files: reveal, ..Default::default() };
+            let text = toml::to_string_pretty(&c).unwrap();
+            let back: Config = toml::from_str(&text).unwrap();
+            assert_eq!(back.clipboard_file_max_mb, max_mb);
+            assert_eq!(back.reveal_received_files, reveal);
         }
     }
 }

@@ -42,6 +42,9 @@ enum UserEvent {
     Tick,
     /// Start-at-login finished changing (it can take a moment, or an admin prompt on Windows).
     LoginChanged,
+    Quit,
+    ExitUi,
+    QuitDone,
 }
 
 struct Tray {
@@ -60,6 +63,13 @@ pub fn launch(background: bool) {
         cmd.arg("--background");
     }
     let _ = cmd.spawn();
+}
+
+/// Tell an open settings window / tray icon process to exit cleanly.
+pub fn notify_exit() {
+    if let Ok(mut s) = TcpStream::connect_timeout(&([127, 0, 0, 1], UI_PORT).into(), Duration::from_millis(300)) {
+        let _ = s.write_all(b"exit\n");
+    }
 }
 
 pub fn run(background: bool) {
@@ -110,8 +120,17 @@ pub fn run(background: bool) {
             for s in l.incoming().flatten() {
                 let mut line = String::new();
                 let _ = BufReader::new(s).read_line(&mut line);
-                if line.trim() == "show" {
-                    let _ = p.send_event(UserEvent::Show);
+                match line.trim() {
+                    "show" => {
+                        let _ = p.send_event(UserEvent::Show);
+                    }
+                    "quit" => {
+                        let _ = p.send_event(UserEvent::Quit);
+                    }
+                    "exit" => {
+                        let _ = p.send_event(UserEvent::ExitUi);
+                    }
+                    _ => {}
                 }
             }
         });
@@ -139,9 +158,13 @@ pub fn run(background: bool) {
         });
     }
 
-    // First time on this computer: start the background service right away.
-    if !background && !service::installed() {
-        set_login(true, &proxy);
+    // First time on this computer, or reopened after quitting: start the background service.
+    if !background {
+        if !service::installed() {
+            set_login(true, &proxy);
+        } else if status::read().is_none() {
+            start_service(&proxy);
+        }
     }
 
     let mut win: Option<(Window, WebView)> = None;
@@ -151,6 +174,7 @@ pub fn run(background: bool) {
     // Where to attach the panel (the icon), whether it's on screen yet, and when it last closed.
     let mut anchor: Option<tray_icon::Rect> = None;
     let mut shown = false;
+    let mut quitting = false;
     let mut height = 560.0;
     // The current panel has finished loading once (so it can be re-shown as is).
     let mut loaded = false;
@@ -198,8 +222,17 @@ pub fn run(background: bool) {
                     save(|c| c.show_tray = false);
                     tray = None;
                 }
+                "quit" => begin_quit(&mut quitting, &mut win, &mut tray, &mut shown, &proxy),
                 _ => {}
             },
+            Event::UserEvent(UserEvent::Quit) => begin_quit(&mut quitting, &mut win, &mut tray, &mut shown, &proxy),
+            Event::UserEvent(UserEvent::ExitUi) => {
+                win = None;
+                tray = None;
+                shown = false;
+                *flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::QuitDone) => *flow = ControlFlow::Exit,
             Event::UserEvent(UserEvent::LoginChanged) => login = service::installed(),
             Event::UserEvent(UserEvent::Tick) => {
                 let st = status::read();
@@ -273,6 +306,7 @@ pub fn run(background: bool) {
                         close_panel(&mut win, &mut shown, tray.is_some());
                         closed_at = std::time::Instant::now();
                     }
+                    "quit" => begin_quit(&mut quitting, &mut win, &mut tray, &mut shown, &proxy),
                     "auto" => save(|c| {
                         c.layout = None;
                         c.peer_side = None;
@@ -325,11 +359,11 @@ pub fn run(background: bool) {
             _ => {}
         }
         // Opening MagicInput brings a hidden icon back, until it's hidden again from its menu.
-        if opened && tray.is_none() {
+        if !quitting && opened && tray.is_none() {
             save(|c| c.show_tray = true);
             tray = make_tray();
         }
-        if show {
+        if !quitting && show {
             match &win {
                 // Kept from last time (icon mode): attach it again and replay the entrance.
                 Some((w, wv)) if loaded && !w.is_visible() => {
@@ -355,7 +389,7 @@ pub fn run(background: bool) {
             }
         }
         // Nothing on screen and no icon: nothing left to do.
-        if win.is_none() && tray.is_none() {
+        if !quitting && win.is_none() && tray.is_none() {
             *flow = ControlFlow::Exit;
         }
     });
@@ -540,6 +574,8 @@ fn make_tray() -> Option<Tray> {
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id("settings", "Open MagicInput", true, None),
         &MenuItem::with_id("hide", if cfg!(target_os = "macos") { "Hide from Menu Bar" } else { "Hide Icon" }, true, None),
+        &PredefinedMenuItem::separator(),
+        &MenuItem::with_id("quit", "Quit MagicInput", true, None),
     ])
     .ok()?;
     // On a Mac the icon is drawn as a template, so it follows the menu bar's light/dark look.
@@ -633,6 +669,37 @@ fn save(change: impl FnOnce(&mut Config)) {
     let mut c = Config::load();
     change(&mut c);
     c.save();
+}
+
+fn begin_quit(
+    quitting: &mut bool,
+    win: &mut Option<(Window, WebView)>,
+    tray: &mut Option<Tray>,
+    shown: &mut bool,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
+    if *quitting {
+        return;
+    }
+    *quitting = true;
+    *shown = false;
+    *win = None;
+    *tray = None;
+    let p = proxy.clone();
+    std::thread::spawn(move || {
+        service::quit();
+        let _ = p.send_event(UserEvent::QuitDone);
+    });
+}
+
+fn start_service(proxy: &EventLoopProxy<UserEvent>) {
+    let p = proxy.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = service::start_installed() {
+            log::warn!("start service: {e}");
+        }
+        let _ = p.send_event(UserEvent::LoginChanged);
+    });
 }
 
 fn set_login(enable: bool, proxy: &EventLoopProxy<UserEvent>) {

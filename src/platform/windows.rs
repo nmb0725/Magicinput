@@ -335,3 +335,38 @@ pub fn reveal(path: &std::path::Path) {
     use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
 }
+
+pub fn clipboard_seq() -> Option<u64> {
+    use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    (seq != 0).then_some(seq as u64)
+}
+
+pub fn clipboard_files() -> Option<Vec<std::path::PathBuf>> {
+    for attempt in 0..5 {
+        match arboard::Clipboard::new().and_then(|mut cb| cb.get().file_list()) {
+            Ok(files) => return (!files.is_empty()).then_some(files),
+            Err(arboard::Error::ClipboardOccupied) if attempt < 4 => {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+pub fn set_clipboard_files(paths: &[std::path::PathBuf]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    for attempt in 0..5 {
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set().file_list(paths)) {
+            Ok(()) => return true,
+            Err(arboard::Error::ClipboardOccupied) if attempt < 4 => {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            Err(_) => break,
+        }
+    }
+    false
+}

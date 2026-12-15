@@ -156,8 +156,18 @@ pub fn init() -> Result<(), String> {
             log::warn!("{msg}");
             // Keep waiting instead of exiting, so it just starts working once allowed.
             while !granted() {
+                if crate::service::take_quit_signal() {
+                    crate::status::clear();
+                    std::process::exit(0);
+                }
                 crate::status::write_waiting();
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                for _ in 0..8 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    if crate::service::take_quit_signal() {
+                        crate::status::clear();
+                        std::process::exit(0);
+                    }
+                }
             }
             log::info!("Permission granted");
         }
@@ -580,6 +590,27 @@ pub fn idle_ms() -> u64 {
 /// Show a file in Finder.
 pub fn reveal(path: &std::path::Path) {
     let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+}
+
+pub fn clipboard_seq() -> Option<u64> {
+    use objc2::rc::Retained;
+    use objc2::{ClassType, msg_send};
+    use objc2_app_kit::NSPasteboard;
+    autoreleasepool(|_| {
+        let pb: Option<Retained<NSPasteboard>> = unsafe { msg_send![NSPasteboard::class(), generalPasteboard] };
+        pb.map(|p| p.changeCount() as u64)
+    })
+}
+
+pub fn clipboard_files() -> Option<Vec<std::path::PathBuf>> {
+    autoreleasepool(|_| arboard::Clipboard::new().ok()?.get().file_list().ok().filter(|v| !v.is_empty()))
+}
+
+pub fn set_clipboard_files(paths: &[std::path::PathBuf]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    autoreleasepool(|_| arboard::Clipboard::new().and_then(|mut cb| cb.set().file_list(paths)).is_ok())
 }
 
 #[cfg(test)]
