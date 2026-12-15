@@ -23,8 +23,13 @@ pub fn take_quit_signal() -> bool {
     }
 }
 
+pub fn port_busy(port: u16) -> bool {
+    std::net::TcpListener::bind(("0.0.0.0", port)).is_err()
+}
+
 pub fn quit() {
-    let was_running = crate::status::read().is_some();
+    let port = crate::config::Config::read().map(|c| c.port).unwrap_or(crate::config::DEFAULT_PORT);
+    let was_running = crate::status::read().is_some() || port_busy(port);
     let p = quit_path();
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
@@ -32,13 +37,13 @@ pub fn quit() {
     let _ = std::fs::write(&p, b"quit");
     let steps = if was_running { 15 } else { 3 };
     for _ in 0..steps {
-        if !p.exists() && crate::status::read().is_none() {
+        if !p.exists() && crate::status::read().is_none() && !port_busy(port) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let _ = std::fs::remove_file(&p);
-    if crate::status::read().is_some() {
+    if crate::status::read().is_some() || port_busy(port) {
         #[cfg(target_os = "macos")]
         {
             let _ = run(Command::new("launchctl").args(["bootout", &format!("{}/{LABEL}", gui_domain())]));
@@ -229,6 +234,22 @@ pub fn install(keep: Option<u32>) -> Result<String, String> {
 /// End the background service (not the settings window) and wait until it has exited.
 #[cfg(windows)]
 fn stop_running() {
+    let port = crate::config::Config::read().map(|c| c.port).unwrap_or(crate::config::DEFAULT_PORT);
+    let p = quit_path();
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(&p, b"quit");
+    for _ in 0..10 {
+        if !port_busy(port) {
+            let _ = std::fs::remove_file(&p);
+            crate::status::clear();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = std::fs::remove_file(&p);
+
     let _ = run(Command::new("schtasks").args(["/end", "/tn", TASK]));
     let _ = run(Command::new("powershell").args([
         "-NoProfile",
@@ -237,11 +258,13 @@ fn stop_running() {
     ]));
     // Wait until the service's port is free.
     for _ in 0..20 {
-        if std::net::TcpListener::bind(("0.0.0.0", crate::config::DEFAULT_PORT)).is_ok() {
-            return;
+        if !port_busy(port) {
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
+    crate::platform::restore_cursors_now();
+    crate::status::clear();
 }
 
 #[cfg(windows)]

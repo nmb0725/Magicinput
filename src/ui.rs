@@ -162,7 +162,7 @@ pub fn run(background: bool) {
     if !background {
         if !service::installed() {
             set_login(true, &proxy);
-        } else if status::read().is_none() {
+        } else if status::read().is_none() && !service::port_busy(cfg.port) {
             start_service(&proxy);
         }
     }

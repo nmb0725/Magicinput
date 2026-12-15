@@ -244,6 +244,7 @@ fn watch_config(core: &'static core::Core, net: std::sync::Arc<net::Net>) {
         std::thread::sleep(std::time::Duration::from_millis(200));
         if service::take_quit_signal() {
             log::info!("Quit requested: stopping MagicInput");
+            status::clear();
             core.on_disconnect();
             platform::cleanup();
             status::clear();

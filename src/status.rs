@@ -1,6 +1,7 @@
 //! A tiny status file the background service keeps up to date for the settings window.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,8 @@ pub struct Status {
     pub updated: u64,
 }
 
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
 pub fn path() -> PathBuf {
     Config::path().with_file_name("status.toml")
 }
@@ -42,13 +45,15 @@ fn now() -> u64 {
 pub fn publish_loop(core: &crate::core::Core) {
     let mut last = Status::default();
     let mut written = 0u64;
-    loop {
+    while !STOPPING.load(Ordering::SeqCst) {
         let mut s = core.status();
         s.updated = last.updated;
         let t = now();
         if s != last || t - written >= 10 {
             s.updated = t;
-            if let Ok(text) = toml::to_string(&s) {
+            if let Ok(text) = toml::to_string(&s)
+                && !STOPPING.load(Ordering::SeqCst)
+            {
                 let _ = std::fs::write(path(), text);
             }
             written = t;
@@ -60,14 +65,20 @@ pub fn publish_loop(core: &crate::core::Core) {
 
 /// The service is stopping: readers should see it as not running right away.
 pub fn clear() {
+    STOPPING.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_file(path());
 }
 
 /// Tell readers the service is up but still waiting for macOS permissions.
 #[allow(dead_code)]
 pub fn write_waiting() {
+    if STOPPING.load(Ordering::SeqCst) {
+        return;
+    }
     let s = Status { waiting_for_permission: true, updated: now(), ..Default::default() };
-    if let Ok(text) = toml::to_string(&s) {
+    if let Ok(text) = toml::to_string(&s)
+        && !STOPPING.load(Ordering::SeqCst)
+    {
         let _ = std::fs::write(path(), text);
     }
 }

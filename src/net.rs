@@ -330,8 +330,10 @@ impl Net {
         let addr = {
             let active = self.active.lock().unwrap();
             let Some(a) = active.as_ref() else { return Ok(false) };
-            let port = self.found.lock().unwrap().get(&a.peer_id).map(|f| f.port);
-            SocketAddr::new(a.stream.peer_addr()?.ip(), port.unwrap_or(self.cfg.read().unwrap().port))
+            let cfg = self.cfg.read().unwrap();
+            let found_port = self.found.lock().unwrap().get(&a.peer_id).map(|f| f.port);
+            let configured_port = cfg.peer_addr.as_deref().and_then(configured_peer_port);
+            SocketAddr::new(a.stream.peer_addr()?.ip(), found_port.or(configured_port).unwrap_or(cfg.port))
         };
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
         stream.set_nodelay(true)?;
@@ -389,6 +391,17 @@ impl Net {
             }
         }
     }
+}
+
+fn configured_peer_port(addr: &str) -> Option<u16> {
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        return Some(sa.port());
+    }
+    let (host, port) = addr.rsplit_once(':')?;
+    if host.contains(':') {
+        return None;
+    }
+    port.parse().ok()
 }
 
 /// Another computer running MagicInput on this network.

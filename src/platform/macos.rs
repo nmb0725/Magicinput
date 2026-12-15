@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::{Duration, Instant};
 
 use objc2::rc::autoreleasepool;
@@ -130,7 +130,7 @@ const PX_PER_NOTCH: f64 = 40.0;
 
 static TAP: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static SOURCE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-static HIDDEN: AtomicBool = AtomicBool::new(false);
+static CURSOR_HIDDEN: Mutex<bool> = Mutex::new(false);
 
 struct Inject {
     /// Modifier HID usages currently held by injection.
@@ -201,9 +201,9 @@ pub fn run_capture() -> Result<(), String> {
 }
 
 pub fn cleanup() {
-    if HIDDEN.load(Ordering::SeqCst) {
+    if *CURSOR_HIDDEN.lock().unwrap() {
         let p = cursor_pos();
-        grab_end(p.x, p.y);
+        grab_end(p.x, p.y, false);
     }
 }
 
@@ -444,26 +444,45 @@ pub fn warp(x: f64, y: f64) {
 
 /// Freeze and hide our cursor while input goes to the other computer.
 pub fn grab_begin() {
+    let mut hidden = CURSOR_HIDDEN.lock().unwrap();
     autoreleasepool(|_| unsafe {
         CGAssociateMouseAndMouseCursorPosition(0);
-        if !HIDDEN.swap(true, Ordering::SeqCst) {
+        if !*hidden {
             CGDisplayHideCursor(CGMainDisplayID());
+            *hidden = true;
         }
     });
 }
 
-pub fn grab_end(x: f64, y: f64) {
-    autoreleasepool(|_| unsafe {
-        CGAssociateMouseAndMouseCursorPosition(1);
-        if HIDDEN.swap(false, Ordering::SeqCst) {
-            CGDisplayShowCursor(CGMainDisplayID());
-        }
-        CGWarpMouseCursorPosition(CGPoint { x, y });
-    });
-    // Post a tiny synthetic move (tagged MAGIC so our tap ignores it) to wake WindowServer's
-    // cursor sprite immediately, including when hidden by keyboard input (Control+Option+Esc).
-    inject_move(x + 1.0, y, 1.0, 0.0);
-    inject_move(x, y, -1.0, 0.0);
+pub fn grab_end(x: f64, y: f64, wake: bool) {
+    {
+        let mut hidden = CURSOR_HIDDEN.lock().unwrap();
+        autoreleasepool(|_| unsafe {
+            CGAssociateMouseAndMouseCursorPosition(1);
+            if *hidden {
+                CGDisplayShowCursor(CGMainDisplayID());
+                *hidden = false;
+            }
+            CGWarpMouseCursorPosition(CGPoint { x, y });
+        });
+    }
+    // Post a synthetic move (tagged MAGIC so our tap ignores it) to wake WindowServer's cursor
+    // sprite immediately, including when hidden by keyboard input (Control+Option+Esc).
+    if wake {
+        inject_move(x + 1.0, y, 1.0, 0.0);
+        inject_move(x, y, -1.0, 0.0);
+    } else {
+        inject_move(x, y, 0.0, 0.0);
+    }
+}
+
+pub fn defer_release(keys: Vec<u16>, buttons: Vec<Button>, pos: (f64, f64)) {
+    for hid in keys {
+        inject_key(hid, false);
+    }
+    for b in buttons {
+        inject_button(b, false, pos.0, pos.1);
+    }
 }
 
 unsafe fn post(e: Ref, flags: u64) {

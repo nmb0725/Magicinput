@@ -86,6 +86,61 @@ fn is_copy_mods(mods: keymap::Modifiers) -> bool {
     }
 }
 
+struct Release {
+    keys: Vec<u16>,
+    buttons: Vec<Button>,
+    pos: (f64, f64),
+}
+
+impl Release {
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.buttons.is_empty()
+    }
+
+    fn run(self) {
+        for hid in self.keys {
+            platform::inject_key(hid, false);
+        }
+        for b in self.buttons {
+            platform::inject_button(b, false, self.pos.0, self.pos.1);
+        }
+    }
+
+    fn run_deferred(self) {
+        if !self.is_empty() {
+            platform::defer_release(self.keys, self.buttons, self.pos);
+        }
+    }
+}
+
+struct EnterEffect {
+    home: Option<(f64, f64)>,
+    release: Release,
+    warp: Option<(f64, f64)>,
+}
+
+impl EnterEffect {
+    fn run(self) {
+        if let Some(p) = self.home {
+            platform::grab_end(p.0, p.1, false);
+        }
+        self.release.run();
+        if let Some(p) = self.warp {
+            platform::warp(p.0, p.1);
+        }
+    }
+}
+
+fn take_injected(st: &mut State) -> Release {
+    let (mods, keys): (Vec<u16>, Vec<u16>) =
+        std::mem::take(&mut st.injected_keys).into_iter().partition(|&h| keymap::is_modifier(h));
+    Release {
+        keys: keys.into_iter().chain(mods).collect(),
+        buttons: std::mem::take(&mut st.injected_buttons).into_iter().collect(),
+        pos: st.cur,
+    }
+}
+
 /// Input captured from this computer's own keyboard and mouse.
 #[derive(Debug, Clone, Copy)]
 pub enum LocalEvent {
@@ -295,13 +350,7 @@ impl Core {
         None
     }
 
-    fn handle_remote_key(
-        &self,
-        st: &mut State,
-        hid: u16,
-        down: bool,
-        inject: impl FnOnce(u16, bool),
-    ) -> Option<Option<u64>> {
+    fn prepare_remote_key(&self, st: &mut State, hid: u16, down: bool) -> Option<(u16, Option<Option<u64>>)> {
         let hid = key_here(hid, self.cfg.read().unwrap().swap_ctrl_cmd, st.peer.as_ref().map(|p| p.os));
         let newly_pressed = if down {
             st.injected_keys.insert(hid)
@@ -312,8 +361,7 @@ impl Core {
         };
         let mods = keymap::Modifiers::from_hids(&st.injected_keys);
         let trigger = self.observe_copy_tap(st, hid, down, newly_pressed, mods);
-        inject(hid, down);
-        trigger
+        Some((hid, trigger))
     }
 
     fn send(&self, m: Msg) {
@@ -354,7 +402,9 @@ impl Core {
                             && k.iter().any(|h| keymap::is_ctrl(*h))
                             && k.iter().any(|h| keymap::is_alt(*h))
                         {
-                            self.escape_from_remote(&mut st, platform::grab_end);
+                            let p = self.escape_from_remote_locked(&mut st);
+                            drop(st);
+                            platform::grab_end(p.0, p.1, true);
                             return true;
                         }
                         if send {
@@ -404,7 +454,7 @@ impl Core {
                                 if st.keys_to_peer {
                                     self.keyboard_home(&mut st);
                                 } else {
-                                    self.release_injected(&mut st);
+                                    let release = take_injected(&mut st);
                                     st.keyboard_claimed = false;
                                     st.keys_to_peer = true;
                                     st.keyboard_pinned = true;
@@ -412,6 +462,7 @@ impl Core {
                                     let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
                                     info!("Keyboard → {name} (hotkey)");
                                     drop(st);
+                                    release.run_deferred();
                                     self.share_clipboard();
                                 }
                                 return true;
@@ -512,15 +563,16 @@ impl Core {
                         st.copy_key_down = false;
                         st.copy_taps.reset();
                         st.keyboard_claimed = false;
-                        self.release_injected(&mut st);
+                        let release = take_injected(&mut st);
                         st.active_side = side;
                         st.last_switch = Instant::now();
                         st.forwarded_keys.clear();
-                        platform::grab_begin();
-                        self.send(Msg::Enter { ratio, side });
                         let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
                         info!("→ controlling {name} (via the {} edge)", format!("{side:?}").to_lowercase());
                         drop(st);
+                        release.run_deferred();
+                        platform::grab_begin();
+                        self.send(Msg::Enter { ratio, side });
                         self.share_clipboard();
                         return true;
                     }
@@ -544,7 +596,7 @@ impl Core {
                 if take_over {
                     let ds = self.displays(&mut st);
                     let ratio = geom::ratio_on_side(&ds, st.cur.0, st.cur.1, st.active_side);
-                    self.release_injected(&mut st);
+                    let release = take_injected(&mut st);
                     self.mode.store(LOCAL, Ordering::SeqCst);
                     st.last_switch = Instant::now();
                     st.local_motion = 0.0;
@@ -557,6 +609,7 @@ impl Core {
                     let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
                     info!("Using this computer's own mouse/keyboard: taking control back from {name}");
                     drop(st);
+                    release.run_deferred();
                     self.share_clipboard();
                 }
                 // Either way the event goes through as usual.
@@ -642,21 +695,28 @@ impl Core {
     }
 
     fn apply(&self, msg: Msg) {
+        let asleep = matches!(msg, Msg::Enter { .. }) && platform::displays_asleep();
         let mut st = self.st.lock().unwrap();
         let mode = self.mode.load(Ordering::SeqCst);
         match msg {
             Msg::Enter { ratio, side: their_side } => {
-                self.handle_enter(&mut st, mode, ratio, their_side, platform::displays_asleep());
+                let effect = self.handle_enter(&mut st, mode, ratio, their_side, asleep);
+                drop(st);
+                effect.run();
             }
             Msg::Leave { ratio } => match mode {
                 REMOTE => {
-                    self.come_home(&mut st, Some(ratio));
+                    let p = self.come_home_state(&mut st, Some(ratio));
+                    drop(st);
+                    platform::grab_end(p.0, p.1, false);
                     info!("Back on this computer");
                 }
                 CONTROLLED => {
                     // The controller used its escape hotkey.
-                    self.release_injected(&mut st);
+                    let release = take_injected(&mut st);
                     self.mode.store(LOCAL, Ordering::SeqCst);
+                    drop(st);
+                    release.run();
                 }
                 _ => {}
             },
@@ -679,7 +739,7 @@ impl Core {
                 match step {
                     None if st.injected_buttons.is_empty() => {
                         let ratio = geom::ratio_on_side(&ds, cur.0, cur.1, side);
-                        self.release_injected(&mut st);
+                        let release = take_injected(&mut st);
                         self.mode.store(LOCAL, Ordering::SeqCst);
                         st.last_switch = Instant::now();
                         st.local_buttons.clear();
@@ -687,11 +747,13 @@ impl Core {
                         let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
                         info!("→ back to {name}");
                         drop(st);
+                        release.run();
                         self.share_clipboard();
                     }
                     next => {
                         let next = next.unwrap_or(cur);
                         st.cur = next;
+                        drop(st);
                         platform::inject_move(next.0, next.1, dx, dy);
                     }
                 }
@@ -702,23 +764,30 @@ impl Core {
                 } else {
                     st.injected_buttons.remove(&button);
                 }
-                platform::inject_button(button, down, st.cur.0, st.cur.1);
+                let cur = st.cur;
+                drop(st);
+                platform::inject_button(button, down, cur.0, cur.1);
             }
             Msg::Wheel { dx, dy } if mode == CONTROLLED => {
+                drop(st);
                 let s = self.cfg.read().unwrap().scroll_speed;
                 platform::inject_wheel(dx * s, dy * s);
             }
             Msg::Key { hid, down } if mode == CONTROLLED || mode == LOCAL => {
-                if let Some(seq_before) = self.handle_remote_key(&mut st, hid, down, platform::inject_key) {
-                    drop(st);
-                    self.trigger_file_send(seq_before);
+                let prepared = self.prepare_remote_key(&mut st, hid, down);
+                drop(st);
+                if let Some((hid, trigger)) = prepared {
+                    platform::inject_key(hid, down);
+                    if let Some(seq_before) = trigger {
+                        self.trigger_file_send(seq_before);
+                    }
                 }
             }
             // MagicInput 0.4 announced its trial status; there's no trial anymore.
             Msg::Access { .. } => {}
             // The other computer was clicked: our keyboard types there now.
             Msg::Focus if mode == LOCAL && !st.keyboard_pinned => {
-                self.release_injected(&mut st);
+                let release = take_injected(&mut st);
                 st.keyboard_claimed = false;
                 st.local_motion = 0.0;
                 st.keys_to_peer = self.cfg.read().unwrap().keyboard_follows_click;
@@ -726,6 +795,8 @@ impl Core {
                     let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
                     info!("Keyboard → {name} (it was clicked last)");
                 }
+                drop(st);
+                release.run();
             }
             Msg::Layout { layout, time } => {
                 if time > self.cfg.read().unwrap().layout_time {
@@ -866,17 +937,26 @@ impl Core {
         st.copy_taps.reset();
         st.keyboard_claimed = false;
         st.forwarded_keys.clear();
-        match self.mode.load(Ordering::SeqCst) {
-            REMOTE => self.come_home(&mut st, None),
+        let (home, release) = match self.mode.load(Ordering::SeqCst) {
+            REMOTE => (Some(self.come_home_state(&mut st, None)), None),
             CONTROLLED => {
-                self.release_injected(&mut st);
+                let release = take_injected(&mut st);
                 self.mode.store(LOCAL, Ordering::SeqCst);
+                (None, Some(release))
             }
             // Keys the other computer was typing here.
-            _ => self.release_injected(&mut st),
+            _ => (None, Some(take_injected(&mut st))),
+        };
+        let peer_name = st.peer.take().map(|p| p.name);
+        drop(st);
+        if let Some(p) = home {
+            platform::grab_end(p.0, p.1, true);
         }
-        if let Some(p) = st.peer.take() {
-            warn!("Disconnected from {}", p.name);
+        if let Some(r) = release {
+            r.run();
+        }
+        if let Some(name) = peer_name {
+            warn!("Disconnected from {name}");
         }
     }
 
@@ -893,12 +973,8 @@ impl Core {
         }
     }
 
-    /// Controller side: stop forwarding and put the cursor back on this computer.
-    fn come_home(&self, st: &mut State, ratio: Option<f64>) {
-        self.come_home_with(st, ratio, platform::grab_end);
-    }
-
-    fn come_home_with(&self, st: &mut State, ratio: Option<f64>, grab_end: impl FnOnce(f64, f64)) {
+    /// Controller side: stop forwarding and compute where the cursor should return on this computer.
+    fn come_home_state(&self, st: &mut State, ratio: Option<f64>) -> (f64, f64) {
         let p = self.come_home_pos(st, ratio);
         self.release_forwarded_locked(st);
         self.mode.store(LOCAL, Ordering::SeqCst);
@@ -912,16 +988,17 @@ impl Core {
         st.copy_key_down = false;
         st.copy_taps.reset();
         st.keyboard_claimed = false;
-        grab_end(p.0, p.1);
+        p
     }
 
-    fn escape_from_remote(&self, st: &mut State, grab_end: impl FnOnce(f64, f64)) {
+    fn escape_from_remote_locked(&self, st: &mut State) -> (f64, f64) {
         info!("Escape hotkey: taking control back");
         let swallow: Vec<u16> = st.forwarded_keys.iter().copied().collect();
         self.release_forwarded_locked(st);
         self.send(Msg::Leave { ratio: 0.5 }); // tells the target to let go
-        self.come_home_with(st, None, grab_end);
+        let p = self.come_home_state(st, None);
         st.swallow_ups.extend(swallow);
+        p
     }
 
     /// This computer was clicked with its own mouse or trackpad: from now on the other computer's
@@ -980,17 +1057,6 @@ impl Core {
         info!("Keyboard back on this computer");
     }
 
-    fn release_injected(&self, st: &mut State) {
-        let (mods, keys): (Vec<u16>, Vec<u16>) =
-            std::mem::take(&mut st.injected_keys).into_iter().partition(|&h| keymap::is_modifier(h));
-        for hid in keys.into_iter().chain(mods) {
-            platform::inject_key(hid, false);
-        }
-        for b in std::mem::take(&mut st.injected_buttons) {
-            platform::inject_button(b, false, st.cur.0, st.cur.1);
-        }
-    }
-
     fn displays(&self, st: &mut State) -> Vec<Rect> {
         if st.displays_at.elapsed() > Duration::from_secs(2) {
             let fresh = platform::displays();
@@ -1003,13 +1069,15 @@ impl Core {
         st.displays.clone()
     }
 
-    fn handle_enter(&self, st: &mut State, mode: u8, ratio: f64, their_side: Side, displays_asleep: bool) {
-        if mode == REMOTE {
+    fn handle_enter(&self, st: &mut State, mode: u8, ratio: f64, their_side: Side, displays_asleep: bool) -> EnterEffect {
+        let home = if mode == REMOTE {
             // Both pushed at once; let theirs win and give ours back.
             self.release_forwarded_locked(st);
-            self.come_home(st, Some(0.5));
-        }
-        self.release_injected(st);
+            Some(self.come_home_state(st, Some(0.5)))
+        } else {
+            None
+        };
+        let release = take_injected(st);
         if st.keys_to_peer {
             self.keyboard_home(st);
         }
@@ -1026,20 +1094,20 @@ impl Core {
             st.last_switch = Instant::now();
             self.send(Msg::Leave { ratio });
             info!("Ignoring enter while displays are asleep");
-            return;
+            return EnterEffect { home, release, warp: None };
         }
         // Leaving their right edge means arriving at our left edge.
         let side = their_side.opposite();
         st.active_side = side;
         let ds = self.displays(st);
         let p = geom::entry_point(&ds, side, ratio, 1.0);
-        platform::warp(p.0, p.1);
         st.cur = p;
         st.last_switch = Instant::now();
         st.push = 0.0;
         self.mode.store(CONTROLLED, Ordering::SeqCst);
         let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
         info!("← {name} is controlling this computer");
+        EnterEffect { home, release, warp: Some(p) }
     }
 
     /// Send our clipboard text to the other computer if it changed. Runs off the input thread
@@ -1232,7 +1300,8 @@ mod tests {
         let (core, rx) = connected(true);
         {
             let mut st = core.st.lock().unwrap();
-            core.handle_enter(&mut st, LOCAL, 0.35, Side::Right, true);
+            let effect = core.handle_enter(&mut st, LOCAL, 0.35, Side::Right, true);
+            assert_eq!(effect.warp, None);
         }
         assert_eq!(core.mode.load(Ordering::SeqCst), LOCAL);
         assert!(matches!(rx.try_recv(), Ok(Msg::Leave { ratio }) if (ratio - 0.35).abs() < 1e-9));
@@ -1544,20 +1613,20 @@ mod tests {
 
         let peer_copy_mod = if peer_os == Os::Windows { 0xE0 } else { 0xE3 };
         let mut st = core.st.lock().unwrap();
-        assert_eq!(core.handle_remote_key(&mut st, peer_copy_mod, true, |_, _| {}), None);
+        assert_eq!(core.prepare_remote_key(&mut st, peer_copy_mod, true), Some((if Os::current() == Os::Mac { 0xE3 } else { 0xE0 }, None)));
         for tap in 0..3 {
-            let trig = core.handle_remote_key(&mut st, keymap::HID_C, true, |_, _| {});
+            let prepared = core.prepare_remote_key(&mut st, keymap::HID_C, true).unwrap();
             if tap < 2 {
-                assert_eq!(trig, None);
+                assert_eq!(prepared.1, None);
                 // Auto-repeat while held does not count as another tap.
-                assert_eq!(core.handle_remote_key(&mut st, keymap::HID_C, true, |_, _| {}), None);
+                assert_eq!(core.prepare_remote_key(&mut st, keymap::HID_C, true).unwrap().1, None);
             } else {
-                assert!(trig.is_some());
-                core.trigger_file_send(trig.unwrap());
+                assert!(prepared.1.is_some());
+                core.trigger_file_send(prepared.1.unwrap());
             }
-            assert_eq!(core.handle_remote_key(&mut st, keymap::HID_C, false, |_, _| {}), None);
+            assert_eq!(core.prepare_remote_key(&mut st, keymap::HID_C, false), Some((keymap::HID_C, None)));
         }
-        assert_eq!(core.handle_remote_key(&mut st, peer_copy_mod, false, |_, _| {}), None);
+        assert!(core.prepare_remote_key(&mut st, peer_copy_mod, false).is_some());
         drop(st);
 
         assert!(frx.try_recv().is_ok());
@@ -1579,14 +1648,13 @@ mod tests {
         assert!(core.on_local_input(key(0xE0, true)));
         assert!(core.on_local_input(key(0xE2, true)));
 
-        let mut captured = None;
-        {
+        let p = {
             let mut st = core.st.lock().unwrap();
             st.forwarded_keys.insert(keymap::HID_ESCAPE);
-            core.escape_from_remote(&mut st, |x, y| captured = Some((x, y)));
-        }
+            core.escape_from_remote_locked(&mut st)
+        };
 
-        assert_eq!(captured, Some((1280.0, 720.0)));
+        assert_eq!(p, (1280.0, 720.0));
         assert_eq!(core.mode.load(Ordering::SeqCst), LOCAL);
 
         let msgs: Vec<Msg> = rx.try_iter().collect();

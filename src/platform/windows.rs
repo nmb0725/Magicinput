@@ -1,8 +1,10 @@
 //! Windows backend: low-level hooks for capture, SendInput for injection.
 
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+use crossbeam_channel::{Sender, unbounded};
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
@@ -23,8 +25,37 @@ const LLKHF_EXTENDED_BIT: u32 = 0x01;
 static GRABBED: AtomicBool = AtomicBool::new(false);
 static CENTER_X: AtomicI32 = AtomicI32::new(0);
 static CENTER_Y: AtomicI32 = AtomicI32::new(0);
-static HIDDEN: AtomicBool = AtomicBool::new(false);
+static WANT_HIDDEN: AtomicBool = AtomicBool::new(false);
+static CURSOR_HIDDEN: Mutex<bool> = Mutex::new(false);
 static SCROLL_REM: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+static WORKER: OnceLock<Sender<WinAction>> = OnceLock::new();
+
+enum WinAction {
+    SyncCursor { wake: bool },
+    Release { keys: Vec<u16>, buttons: Vec<Button>, pos: (f64, f64) },
+}
+
+fn worker() -> &'static Sender<WinAction> {
+    WORKER.get_or_init(|| {
+        let (tx, rx) = unbounded();
+        std::thread::spawn(move || {
+            for action in rx {
+                match action {
+                    WinAction::SyncCursor { wake } => sync_cursor(wake),
+                    WinAction::Release { keys, buttons, pos } => {
+                        for hid in keys {
+                            inject_key(hid, false);
+                        }
+                        for b in buttons {
+                            inject_button(b, false, pos.0, pos.1);
+                        }
+                    }
+                }
+            }
+        });
+        tx
+    })
+}
 
 pub fn init() -> Result<(), String> {
     unsafe {
@@ -53,7 +84,12 @@ pub fn run_capture() -> Result<(), String> {
 }
 
 pub fn cleanup() {
-    show_cursor();
+    WANT_HIDDEN.store(false, Ordering::SeqCst);
+    let mut hidden = CURSOR_HIDDEN.lock().unwrap();
+    if *hidden {
+        show_cursor_now();
+        *hidden = false;
+    }
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -210,30 +246,59 @@ pub fn grab_begin() {
         SetCursorPos(cx, cy);
     }
     GRABBED.store(true, Ordering::SeqCst);
-    hide_cursor();
+    WANT_HIDDEN.store(true, Ordering::SeqCst);
+    let _ = worker().send(WinAction::SyncCursor { wake: false });
 }
 
-pub fn grab_end(x: f64, y: f64) {
-    GRABBED.store(false, Ordering::SeqCst);
-    show_cursor();
+pub fn grab_end(x: f64, y: f64, wake: bool) {
     unsafe {
         SetCursorPos(x as i32, y as i32);
     }
-    // Nudge the pointer (tagged with MAGIC_INFO so our hook ignores it) so Windows immediately
-    // repaints the restored system cursor and unhides it after keyboard input (Ctrl+Alt+Esc).
-    send(&[mouse(1, 0, 0, MOUSEEVENTF_MOVE)]);
-    inject_move(x, y, 0.0, 0.0);
+    GRABBED.store(false, Ordering::SeqCst);
+    WANT_HIDDEN.store(false, Ordering::SeqCst);
+    let _ = worker().send(WinAction::SyncCursor { wake });
+}
+
+pub fn defer_release(keys: Vec<u16>, buttons: Vec<Button>, pos: (f64, f64)) {
+    if !keys.is_empty() || !buttons.is_empty() {
+        let _ = worker().send(WinAction::Release { keys, buttons, pos });
+    }
+}
+
+pub fn restore_cursors_now() {
+    WANT_HIDDEN.store(false, Ordering::SeqCst);
+    let mut hidden = CURSOR_HIDDEN.lock().unwrap();
+    show_cursor_now();
+    *hidden = false;
 }
 
 const CURSOR_IDS: [u32; 13] = [
     32512, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650,
 ];
 
-/// Swap every system cursor for a blank one (Windows has no "hide everywhere" call).
-fn hide_cursor() {
-    if HIDDEN.swap(true, Ordering::SeqCst) {
-        return;
+fn sync_cursor(wake: bool) {
+    let mut hidden = CURSOR_HIDDEN.lock().unwrap();
+    let want = WANT_HIDDEN.load(Ordering::SeqCst);
+    let mut restored = false;
+    if want && !*hidden {
+        hide_cursor_now();
+        *hidden = true;
+    } else if !want && *hidden {
+        show_cursor_now();
+        *hidden = false;
+        restored = true;
     }
+    drop(hidden);
+    // Only nudge from this worker thread (never inside a hook or while holding Core::st) so
+    // Windows immediately repaints the restored cursor and unhides it after keyboard input.
+    if (wake || restored) && !WANT_HIDDEN.load(Ordering::SeqCst) {
+        send(&[mouse(1, 0, 0, MOUSEEVENTF_MOVE)]);
+        send(&[mouse(-1, 0, 0, MOUSEEVENTF_MOVE)]);
+    }
+}
+
+/// Swap every system cursor for a blank one (Windows has no "hide everywhere" call).
+fn hide_cursor_now() {
     let and_mask = [0xFFu8; 128];
     let xor_mask = [0u8; 128];
     unsafe {
@@ -247,11 +312,9 @@ fn hide_cursor() {
     }
 }
 
-fn show_cursor() {
-    if HIDDEN.swap(false, Ordering::SeqCst) {
-        unsafe {
-            SystemParametersInfoW(SPI_SETCURSORS, 0, null_mut(), 0);
-        }
+fn show_cursor_now() {
+    unsafe {
+        SystemParametersInfoW(SPI_SETCURSORS, 0, null_mut(), 0);
     }
 }
 
