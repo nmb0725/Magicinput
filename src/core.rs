@@ -271,7 +271,6 @@ impl Core {
                                 st.hotkey_down = true;
                                 st.swallow_ups.insert(hid);
                                 if st.keys_to_peer {
-                                    st.swallow_ups.extend(st.forwarded_keys.iter().copied());
                                     self.keyboard_home(&mut st);
                                 } else {
                                     self.release_injected(&mut st);
@@ -304,7 +303,6 @@ impl Core {
                                 && k.iter().any(|h| keymap::is_ctrl(*h))
                                 && k.iter().any(|h| keymap::is_alt(*h))
                             {
-                                st.swallow_ups.extend(st.forwarded_keys.iter().copied());
                                 self.keyboard_home(&mut st);
                                 return true;
                             }
@@ -656,7 +654,6 @@ impl Core {
         if hotkey_changed {
             st.hotkey_down = false;
             if st.keyboard_pinned {
-                st.swallow_ups.extend(st.forwarded_keys.iter().copied());
                 self.keyboard_home(&mut st);
             }
         }
@@ -812,6 +809,7 @@ impl Core {
 
     /// Stop sending our keyboard to the other computer (releasing any keys held there).
     fn keyboard_home(&self, st: &mut State) {
+        st.swallow_ups.extend(st.forwarded_keys.iter().copied());
         self.release_forwarded_locked(st);
         st.keys_to_peer = false;
         st.keyboard_pinned = false;
