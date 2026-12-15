@@ -17,6 +17,10 @@ pub fn core() -> &'static Core {
     CORE.get().expect("core not installed")
 }
 
+pub fn try_core() -> Option<&'static Core> {
+    CORE.get()
+}
+
 /// This computer's screens in logical units (points), comparable across computers.
 pub fn logical_displays() -> Vec<crate::geom::Rect> {
     let k = pointer_scale();

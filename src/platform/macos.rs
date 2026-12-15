@@ -237,20 +237,28 @@ extern "C" fn tap_callback(_proxy: Ref, ty: u32, ev: Ref, _refcon: Ref) -> Ref {
             }
             KEY_DOWN | KEY_UP => {
                 let code = CGEventGetIntegerValueField(ev, F_KEYCODE) as u16;
-                keymap::hid_from_mac(code).map(|hid| LocalEvent::Key { hid, down: ty == KEY_DOWN })
+                let down = ty == KEY_DOWN;
+                let mods = if down { modifiers_from_flags(CGEventGetFlags(ev)) } else { keymap::Modifiers::NONE };
+                keymap::hid_from_mac(code).map(|hid| LocalEvent::Key { hid, down, mods })
             }
             FLAGS_CHANGED => {
                 let code = CGEventGetIntegerValueField(ev, F_KEYCODE) as u16;
                 let hid = keymap::hid_from_mac(code);
                 if hid == Some(keymap::HID_CAPS_LOCK) {
                     // Caps lock reports one event per toggle; send a full press.
-                    let swallow = core.on_local_input(LocalEvent::Key { hid: keymap::HID_CAPS_LOCK, down: true });
-                    core.on_local_input(LocalEvent::Key { hid: keymap::HID_CAPS_LOCK, down: false });
+                    let mods = modifiers_from_flags(CGEventGetFlags(ev));
+                    let swallow = core.on_local_input(LocalEvent::Key { hid: keymap::HID_CAPS_LOCK, down: true, mods });
+                    core.on_local_input(LocalEvent::Key {
+                        hid: keymap::HID_CAPS_LOCK,
+                        down: false,
+                        mods: keymap::Modifiers::NONE,
+                    });
                     return if swallow { null_mut() } else { ev };
                 }
                 hid.and_then(|hid| {
-                    let down = modifier_is_down(hid, CGEventGetFlags(ev))?;
-                    Some(LocalEvent::Key { hid, down })
+                    let flags = CGEventGetFlags(ev);
+                    let down = modifier_is_down(hid, flags)?;
+                    Some(LocalEvent::Key { hid, down, mods: modifiers_from_flags(flags) })
                 })
             }
             _ => None,
@@ -261,6 +269,15 @@ extern "C" fn tap_callback(_proxy: Ref, ty: u32, ev: Ref, _refcon: Ref) -> Ref {
         };
         if swallow { null_mut() } else { ev }
     })
+}
+
+fn modifiers_from_flags(flags: u64) -> keymap::Modifiers {
+    keymap::Modifiers {
+        ctrl: flags & 0x0004_0000 != 0,
+        alt: flags & 0x0008_0000 != 0,
+        shift: flags & 0x0002_0000 != 0,
+        meta: flags & 0x0010_0000 != 0,
+    }
 }
 
 fn modifier_masks(hid: u16) -> Option<(u64, u64, u64)> {

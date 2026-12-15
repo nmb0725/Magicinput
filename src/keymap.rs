@@ -47,6 +47,7 @@ const TABLE: &[(u16, u16, u16)] = &[
 
 pub const HID_ESCAPE: u16 = 0x29;
 pub const HID_CAPS_LOCK: u16 = 0x39;
+pub const HID_SCROLL_LOCK: u16 = 0x47;
 pub const HID_PAUSE: u16 = 0x48;
 
 pub fn hid_from_mac(code: u16) -> Option<u16> {
@@ -70,11 +71,146 @@ pub fn win_from_hid(hid: u16) -> Option<u16> {
 pub fn is_ctrl(hid: u16) -> bool {
     hid == 0xE0 || hid == 0xE4
 }
+pub fn is_shift(hid: u16) -> bool {
+    hid == 0xE1 || hid == 0xE5
+}
 pub fn is_alt(hid: u16) -> bool {
     hid == 0xE2 || hid == 0xE6
 }
+pub fn is_meta(hid: u16) -> bool {
+    hid == 0xE3 || hid == 0xE7
+}
 pub fn is_modifier(hid: u16) -> bool {
     (0xE0..=0xE7).contains(&hid)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+}
+
+impl Modifiers {
+    pub const NONE: Self = Self { ctrl: false, alt: false, shift: false, meta: false };
+
+    pub fn from_hids<'a>(hids: impl IntoIterator<Item = &'a u16>) -> Self {
+        let mut m = Self::NONE;
+        for &h in hids {
+            m.ctrl |= is_ctrl(h);
+            m.alt |= is_alt(h);
+            m.shift |= is_shift(h);
+            m.meta |= is_meta(h);
+        }
+        m
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            ctrl: self.ctrl || other.ctrl,
+            alt: self.alt || other.alt,
+            shift: self.shift || other.shift,
+            meta: self.meta || other.meta,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hotkey {
+    pub mods: Modifiers,
+    pub hid: u16,
+}
+
+impl Hotkey {
+    /// Parse a hotkey string like `"ScrollLock"`, `"Ctrl+Alt+K"`, or `""`/`"off"`/`"none"` to disable.
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        if s.is_empty() || s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        let mut mods = Modifiers::NONE;
+        let mut hid = None;
+        for part in s.split('+') {
+            let token = part.trim().to_ascii_lowercase();
+            if token.is_empty() {
+                return None;
+            }
+            match token.as_str() {
+                "ctrl" | "control" => mods.ctrl = true,
+                "alt" | "option" | "opt" => mods.alt = true,
+                "shift" => mods.shift = true,
+                "cmd" | "command" | "win" | "super" | "meta" | "gui" => mods.meta = true,
+                _ => {
+                    if hid.is_some() {
+                        return None;
+                    }
+                    hid = Some(hid_from_name(&token)?);
+                }
+            }
+        }
+        Some(Self { mods, hid: hid? })
+    }
+
+    pub fn matches(self, hid: u16, mods: Modifiers) -> bool {
+        self.hid == hid && self.mods == mods
+    }
+}
+
+fn hid_from_name(name: &str) -> Option<u16> {
+    if name.len() == 1 {
+        let b = name.as_bytes()[0];
+        if b.is_ascii_lowercase() {
+            return Some(0x04 + (b - b'a') as u16);
+        }
+        if (b'1'..=b'9').contains(&b) {
+            return Some(0x1E + (b - b'1') as u16);
+        }
+    }
+    if let Some(rest) = name.strip_prefix('f')
+        && let Ok(n) = rest.parse::<u16>()
+    {
+        if (1..=12).contains(&n) {
+            return Some(0x3A + n - 1);
+        }
+        if (13..=20).contains(&n) {
+            return Some(0x68 + n - 13);
+        }
+    }
+    Some(match name {
+        "0" => 0x27,
+        "enter" | "return" => 0x28,
+        "esc" | "escape" => 0x29,
+        "backspace" => 0x2A,
+        "tab" => 0x2B,
+        "space" => 0x2C,
+        "-" | "minus" => 0x2D,
+        "=" | "equal" => 0x2E,
+        "[" => 0x2F,
+        "]" => 0x30,
+        "\\" => 0x31,
+        ";" => 0x33,
+        "'" => 0x34,
+        "`" | "grave" | "backtick" => 0x35,
+        "," => 0x36,
+        "." => 0x37,
+        "/" => 0x38,
+        "capslock" | "caps_lock" | "caps" => 0x39,
+        "printscreen" | "print_screen" | "prtsc" => 0x46,
+        "scrolllock" | "scroll_lock" | "scrlk" => HID_SCROLL_LOCK,
+        "pause" | "break" => HID_PAUSE,
+        "insert" | "ins" => 0x49,
+        "home" => 0x4A,
+        "pageup" | "pgup" => 0x4B,
+        "delete" | "del" => 0x4C,
+        "end" => 0x4D,
+        "pagedown" | "pgdn" => 0x4E,
+        "right" => 0x4F,
+        "left" => 0x50,
+        "down" => 0x51,
+        "up" => 0x52,
+        _ => return None,
+    })
 }
 
 /// Swap Ctrl <-> Cmd/Win so Mac-style shortcuts (Cmd+C) do the native thing on Windows and vice versa.
@@ -131,5 +267,31 @@ mod tests {
         for hid in [0x04, 0x29, 0x39, 0xDF, 0xE8] {
             assert!(!is_modifier(hid), "unexpected modifier {hid:#x}");
         }
+    }
+
+    #[test]
+    fn hotkey_parsing() {
+        assert_eq!(
+            Hotkey::parse("ScrollLock"),
+            Some(Hotkey { mods: Modifiers::NONE, hid: HID_SCROLL_LOCK })
+        );
+        assert_eq!(
+            Hotkey::parse(" scroll_lock "),
+            Some(Hotkey { mods: Modifiers::NONE, hid: HID_SCROLL_LOCK })
+        );
+        assert_eq!(
+            Hotkey::parse("Ctrl+Alt+K"),
+            Some(Hotkey {
+                mods: Modifiers { ctrl: true, alt: true, shift: false, meta: false },
+                hid: 0x0E,
+            })
+        );
+        assert_eq!(Hotkey::parse("F13"), Some(Hotkey { mods: Modifiers::NONE, hid: 0x68 }));
+        assert_eq!(Hotkey::parse(""), None);
+        assert_eq!(Hotkey::parse("off"), None);
+        assert_eq!(Hotkey::parse("NONE"), None);
+        assert_eq!(Hotkey::parse("Ctrl"), None);
+        assert_eq!(Hotkey::parse("A+B"), None);
+        assert_eq!(Hotkey::parse("Ctrl++K"), None);
     }
 }

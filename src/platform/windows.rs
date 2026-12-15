@@ -105,6 +105,16 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     }
 }
 
+unsafe fn current_modifiers() -> keymap::Modifiers {
+    let down = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) < 0 };
+    keymap::Modifiers {
+        ctrl: down(VK_CONTROL),
+        alt: down(VK_MENU),
+        shift: down(VK_SHIFT),
+        meta: down(VK_LWIN) || down(VK_RWIN),
+    }
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         if code < 0 {
@@ -119,6 +129,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let sc = info.scanCode as u16;
         let hid = match info.vkCode as u16 {
             VK_PAUSE => Some(keymap::HID_PAUSE),
+            VK_SCROLL => Some(keymap::HID_SCROLL_LOCK),
+            VK_CANCEL => None,
             // Windows sends a synthetic Left Ctrl (sc 0x21D) around AltGr on international layouts.
             VK_LCONTROL if sc == 0x21D => None,
             VK_LCONTROL => Some(0xE0),
@@ -137,8 +149,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             _ if sc == 0 => None,
             _ => keymap::hid_from_win(if ext { 0xE000 | sc } else { sc }),
         };
+        let mods = if down { current_modifiers() } else { keymap::Modifiers::NONE };
         let swallow = match hid {
-            Some(hid) => core().on_local_input(LocalEvent::Key { hid, down }),
+            Some(hid) => core().on_local_input(LocalEvent::Key { hid, down, mods }),
             None => core().is_remote(),
         };
         if swallow { 1 } else { CallNextHookEx(null_mut(), code, wparam, lparam) }

@@ -41,7 +41,7 @@ pub enum LocalEvent {
     Move { x: f64, y: f64, dx: f64, dy: f64 },
     Button { button: Button, down: bool },
     Wheel { dx: f64, dy: f64 },
-    Key { hid: u16, down: bool },
+    Key { hid: u16, down: bool, mods: keymap::Modifiers },
 }
 
 pub struct Peer {
@@ -75,6 +75,14 @@ struct State {
     forwarded_keys: HashSet<u16>,
     /// The other computer was clicked last: our keyboard types there (see `claim_keyboard`).
     keys_to_peer: bool,
+    /// Hotkey that toggles forwarding only the keyboard (`None` = disabled).
+    keyboard_hotkey: Option<keymap::Hotkey>,
+    /// Keyboard was pinned to the other computer via the hotkey (don't pull it back on mouse input).
+    keyboard_pinned: bool,
+    /// Hotkey trigger key is currently held down (suppresses auto-repeat).
+    hotkey_down: bool,
+    /// KeyUps to swallow locally after a hotkey or escape took control back.
+    swallow_ups: HashSet<u16>,
     /// We were clicked last and told the other computer, so its keyboard types here.
     keyboard_claimed: bool,
     /// Keys and buttons we injected (target side), released when control leaves.
@@ -116,6 +124,7 @@ impl Core {
     pub fn new(cfg: Config, out: Sender<Msg>) -> Core {
         let long_ago = Instant::now() - Duration::from_secs(60);
         let layout_seen = cfg.layout_time;
+        let keyboard_hotkey = keymap::Hotkey::parse(&cfg.keyboard_hotkey);
         Core {
             cfg: RwLock::new(cfg),
             mode: AtomicU8::new(LOCAL),
@@ -137,6 +146,10 @@ impl Core {
                 local_buttons: HashSet::new(),
                 forwarded_keys: HashSet::new(),
                 keys_to_peer: false,
+                keyboard_hotkey,
+                keyboard_pinned: false,
+                hotkey_down: false,
+                swallow_ups: HashSet::new(),
                 keyboard_claimed: false,
                 injected_keys: HashSet::new(),
                 injected_buttons: HashSet::new(),
@@ -194,7 +207,7 @@ impl Core {
                     }
                     LocalEvent::Button { button, down } => self.send(Msg::Button { button, down }),
                     LocalEvent::Wheel { dx, dy } => self.send(Msg::Wheel { dx, dy }),
-                    LocalEvent::Key { hid, down } => {
+                    LocalEvent::Key { hid, down, .. } => {
                         let send = if down {
                             let newly_pressed = st.forwarded_keys.insert(hid);
                             !(keymap::is_modifier(hid) && !newly_pressed)
@@ -234,34 +247,76 @@ impl Core {
                             st.local_buttons.remove(&button);
                         }
                     }
-                    LocalEvent::Key { hid, down } if st.keys_to_peer => {
-                        let send = if down {
-                            let newly_pressed = st.forwarded_keys.insert(hid);
-                            !(keymap::is_modifier(hid) && !newly_pressed)
-                        } else if !st.forwarded_keys.remove(&hid) {
-                            // Pressed before the keyboard moved over: let it come up here.
-                            return false;
+                    LocalEvent::Key { hid, down, mods } => {
+                        if !down {
+                            if st.keyboard_hotkey.is_some_and(|hk| hk.hid == hid) {
+                                st.hotkey_down = false;
+                            }
+                            if st.swallow_ups.remove(&hid) {
+                                return true;
+                            }
                         } else {
-                            true
-                        };
-                        // The escape hotkey also brings the keyboard home.
-                        let k = &st.forwarded_keys;
-                        if down
-                            && hid == keymap::HID_ESCAPE
-                            && k.iter().any(|h| keymap::is_ctrl(*h))
-                            && k.iter().any(|h| keymap::is_alt(*h))
-                        {
-                            self.keyboard_home(&mut st);
+                            if st.hotkey_down && st.keyboard_hotkey.is_some_and(|hk| hk.hid == hid) {
+                                return true;
+                            }
+                            st.swallow_ups.remove(&hid);
+                            let effective_mods = if st.keys_to_peer {
+                                mods.union(keymap::Modifiers::from_hids(&st.forwarded_keys))
+                            } else {
+                                mods
+                            };
+                            if st.peer.is_some()
+                                && st.keyboard_hotkey.is_some_and(|hk| hk.matches(hid, effective_mods))
+                            {
+                                st.hotkey_down = true;
+                                st.swallow_ups.insert(hid);
+                                if st.keys_to_peer {
+                                    st.swallow_ups.extend(st.forwarded_keys.iter().copied());
+                                    self.keyboard_home(&mut st);
+                                } else {
+                                    self.release_injected(&mut st);
+                                    st.keyboard_claimed = false;
+                                    st.keys_to_peer = true;
+                                    st.keyboard_pinned = true;
+                                    st.local_motion = 0.0;
+                                    let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+                                    info!("Keyboard → {name} (hotkey)");
+                                    drop(st);
+                                    self.share_clipboard();
+                                }
+                                return true;
+                            }
+                        }
+                        if st.keys_to_peer {
+                            let send = if down {
+                                let newly_pressed = st.forwarded_keys.insert(hid);
+                                !(keymap::is_modifier(hid) && !newly_pressed)
+                            } else if !st.forwarded_keys.remove(&hid) {
+                                // Pressed before the keyboard moved over: let it come up here.
+                                return false;
+                            } else {
+                                true
+                            };
+                            // The escape hotkey also brings the keyboard home.
+                            let k = &st.forwarded_keys;
+                            if down
+                                && hid == keymap::HID_ESCAPE
+                                && k.iter().any(|h| keymap::is_ctrl(*h))
+                                && k.iter().any(|h| keymap::is_alt(*h))
+                            {
+                                st.swallow_ups.extend(st.forwarded_keys.iter().copied());
+                                self.keyboard_home(&mut st);
+                                return true;
+                            }
+                            if send {
+                                self.send(Msg::Key { hid, down });
+                            }
                             return true;
                         }
-                        if send {
-                            self.send(Msg::Key { hid, down });
-                        }
-                        return true;
                     }
                     LocalEvent::Move { x, y, dx, dy } => {
                         // Using this computer's own mouse again brings its keyboard back too.
-                        if st.keys_to_peer && deliberate_motion(&mut st, dx, dy) {
+                        if st.keys_to_peer && !st.keyboard_pinned && deliberate_motion(&mut st, dx, dy) {
                             self.keyboard_home(&mut st);
                         }
                         if st.peer.is_none()
@@ -313,6 +368,9 @@ impl Core {
                         st.push = 0.0;
                         st.local_buttons.clear();
                         st.keys_to_peer = false;
+                        st.keyboard_pinned = false;
+                        st.hotkey_down = false;
+                        st.swallow_ups.clear();
                         st.keyboard_claimed = false;
                         self.release_injected(&mut st);
                         st.active_side = side;
@@ -510,7 +568,7 @@ impl Core {
                 let s = self.cfg.read().unwrap().scroll_speed;
                 platform::inject_wheel(dx * s, dy * s);
             }
-            Msg::Key { hid, down } if mode == CONTROLLED || (mode == LOCAL && st.keyboard_claimed) => {
+            Msg::Key { hid, down } if mode == CONTROLLED || mode == LOCAL => {
                 let hid = key_here(hid, self.cfg.read().unwrap().swap_ctrl_cmd, st.peer.as_ref().map(|p| p.os));
                 if down {
                     st.injected_keys.insert(hid);
@@ -522,7 +580,7 @@ impl Core {
             // MagicInput 0.4 announced its trial status; there's no trial anymore.
             Msg::Access { .. } => {}
             // The other computer was clicked: our keyboard types there now.
-            Msg::Focus if mode == LOCAL => {
+            Msg::Focus if mode == LOCAL && !st.keyboard_pinned => {
                 self.release_injected(&mut st);
                 st.keyboard_claimed = false;
                 st.local_motion = 0.0;
@@ -589,10 +647,21 @@ impl Core {
     pub fn reload(&self, cfg: Config) {
         let side = cfg.peer_side;
         let (layout, time) = (cfg.layout.clone(), cfg.layout_time);
+        let hotkey = keymap::Hotkey::parse(&cfg.keyboard_hotkey);
+        let follows = cfg.keyboard_follows_click;
         *self.cfg.write().unwrap() = cfg;
         let mut st = self.st.lock().unwrap();
-        if !self.cfg.read().unwrap().keyboard_follows_click {
-            if st.keys_to_peer {
+        let hotkey_changed = st.keyboard_hotkey != hotkey;
+        st.keyboard_hotkey = hotkey;
+        if hotkey_changed {
+            st.hotkey_down = false;
+            if st.keyboard_pinned {
+                st.swallow_ups.extend(st.forwarded_keys.iter().copied());
+                self.keyboard_home(&mut st);
+            }
+        }
+        if !follows {
+            if st.keys_to_peer && !st.keyboard_pinned {
                 self.keyboard_home(&mut st);
             }
             st.keyboard_claimed = false;
@@ -654,6 +723,9 @@ impl Core {
         self.replay.lock().unwrap().items.clear();
         let mut st = self.st.lock().unwrap();
         st.keys_to_peer = false;
+        st.keyboard_pinned = false;
+        st.hotkey_down = false;
+        st.swallow_ups.clear();
         st.keyboard_claimed = false;
         st.forwarded_keys.clear();
         match self.mode.load(Ordering::SeqCst) {
@@ -679,12 +751,15 @@ impl Core {
             }
             _ => geom::entry_point(&ds, st.active_side, ratio, 2.0),
         };
+        self.release_forwarded_locked(st);
         self.mode.store(LOCAL, Ordering::SeqCst);
         st.last_switch = Instant::now();
-        st.forwarded_keys.clear();
         st.local_buttons.clear();
         st.push = 0.0;
         st.keys_to_peer = false;
+        st.keyboard_pinned = false;
+        st.hotkey_down = false;
+        st.swallow_ups.clear();
         st.keyboard_claimed = false;
         platform::grab_end(p.0, p.1);
     }
@@ -694,7 +769,7 @@ impl Core {
     /// Not when this computer has a keyboard of its own: then a click here means working here
     /// with that keyboard, and the other computer's keyboard stays where it is.
     fn claim_keyboard(&self, st: &mut State) {
-        if st.peer.is_none() || !self.cfg.read().unwrap().keyboard_follows_click {
+        if st.peer.is_none() || st.keyboard_pinned || !self.cfg.read().unwrap().keyboard_follows_click {
             return;
         }
         if st.keys_to_peer {
@@ -739,6 +814,7 @@ impl Core {
     fn keyboard_home(&self, st: &mut State) {
         self.release_forwarded_locked(st);
         st.keys_to_peer = false;
+        st.keyboard_pinned = false;
         info!("Keyboard back on this computer");
     }
 
@@ -778,6 +854,9 @@ impl Core {
         st.local_buttons.clear();
         st.local_motion = 0.0;
         st.keyboard_claimed = false;
+        st.keyboard_pinned = false;
+        st.hotkey_down = false;
+        st.swallow_ups.clear();
         if displays_asleep {
             self.mode.store(LOCAL, Ordering::SeqCst);
             st.last_switch = Instant::now();
@@ -805,7 +884,7 @@ impl Core {
         if !self.cfg.read().unwrap().clipboard {
             return;
         }
-        let core: &'static Core = platform::core();
+        let Some(core) = platform::try_core() else { return };
         std::thread::spawn(move || {
             let Ok(mut cb) = arboard::Clipboard::new() else { return };
             let Ok(text) = cb.get_text() else { return };
@@ -861,6 +940,26 @@ mod tests {
         (core, rx)
     }
 
+    fn connected_with_hotkey(hotkey: &str, follows_click: bool) -> (Core, crossbeam_channel::Receiver<Msg>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let core = Core::new(
+            Config {
+                has_keyboard: true,
+                keyboard_follows_click: follows_click,
+                keyboard_hotkey: hotkey.into(),
+                clipboard: false,
+                ..Config::default()
+            },
+            tx,
+        );
+        core.on_connect(Peer { name: "Mac".into(), os: Os::Mac, side_hint: None, screens: vec![], layout: None, layout_time: 0 });
+        (core, rx)
+    }
+
+    fn key(hid: u16, down: bool) -> LocalEvent {
+        LocalEvent::Key { hid, down, mods: keymap::Modifiers::NONE }
+    }
+
     #[test]
     fn keys_swap_ctrl_and_cmd_only_between_a_mac_and_a_pc() {
         let cmd = 0xE3; // left Cmd / Win (HID)
@@ -894,7 +993,7 @@ mod tests {
     fn remote_does_not_swallow_keyup_from_before_crossing() {
         let (core, rx) = connected(true);
         core.mode.store(REMOTE, Ordering::SeqCst);
-        let swallowed = core.on_local_input(LocalEvent::Key { hid: 0xE0, down: false });
+        let swallowed = core.on_local_input(key(0xE0, false));
         assert!(!swallowed, "KeyUp for a key pressed before crossing must reach the local OS");
         assert!(rx.try_recv().is_err(), "must not forward spurious KeyUp to peer");
     }
@@ -903,9 +1002,9 @@ mod tests {
     fn remote_dedups_modifier_auto_repeat_and_releases() {
         let (core, rx) = connected(true);
         core.mode.store(REMOTE, Ordering::SeqCst);
-        assert!(core.on_local_input(LocalEvent::Key { hid: 0xE0, down: true }));
-        assert!(core.on_local_input(LocalEvent::Key { hid: 0xE0, down: true }));
-        assert!(core.on_local_input(LocalEvent::Key { hid: 0xE0, down: false }));
+        assert!(core.on_local_input(key(0xE0, true)));
+        assert!(core.on_local_input(key(0xE0, true)));
+        assert!(core.on_local_input(key(0xE0, false)));
         let msgs: Vec<Msg> = rx.try_iter().collect();
         assert_eq!(msgs, vec![Msg::Key { hid: 0xE0, down: true }, Msg::Key { hid: 0xE0, down: false }]);
     }
@@ -914,8 +1013,8 @@ mod tests {
     fn release_forwarded_clears_stuck_modifiers() {
         let (core, rx) = connected(true);
         core.mode.store(REMOTE, Ordering::SeqCst);
-        assert!(core.on_local_input(LocalEvent::Key { hid: 0xE0, down: true }));
-        assert!(core.on_local_input(LocalEvent::Key { hid: 0xE2, down: true }));
+        assert!(core.on_local_input(key(0xE0, true)));
+        assert!(core.on_local_input(key(0xE2, true)));
         while rx.try_recv().is_ok() {}
         core.release_forwarded();
         let mut released: Vec<u16> = rx
@@ -927,7 +1026,7 @@ mod tests {
             .collect();
         released.sort();
         assert_eq!(released, vec![0xE0, 0xE2]);
-        assert!(!core.on_local_input(LocalEvent::Key { hid: 0xE0, down: false }));
+        assert!(!core.on_local_input(key(0xE0, false)));
     }
 
     #[test]
@@ -968,5 +1067,185 @@ mod tests {
         }
         assert_eq!(core.mode.load(Ordering::SeqCst), LOCAL);
         assert!(matches!(rx.try_recv(), Ok(Msg::Leave { ratio }) if (ratio - 0.35).abs() < 1e-9));
+    }
+
+    #[test]
+    fn scroll_lock_toggles_keyboard_forwarding_and_suppresses_repeat() {
+        // Without a connected peer, ScrollLock passes through normally.
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let solo = Core::new(Config { clipboard: false, ..Config::default() }, tx);
+        assert!(!solo.on_local_input(key(keymap::HID_SCROLL_LOCK, true)));
+        assert!(!solo.on_local_input(key(keymap::HID_SCROLL_LOCK, false)));
+
+        let (core, rx) = connected_with_hotkey("ScrollLock", true);
+        // Press, auto-repeat, release -> toggles ON once and swallows every ScrollLock event.
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, true)));
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, true)));
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, false)));
+        assert!(rx.try_recv().is_err(), "ScrollLock trigger itself must not be forwarded");
+        assert!(core.status().keyboard_to_peer);
+        assert_eq!(core.using_peer(), Some(true));
+
+        // Typed key and held key forward to peer.
+        assert!(core.on_local_input(key(0x04, true)));
+        assert!(core.on_local_input(key(0x04, false)));
+        assert!(core.on_local_input(key(0x05, true)));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            vec![
+                Msg::Key { hid: 0x04, down: true },
+                Msg::Key { hid: 0x04, down: false },
+                Msg::Key { hid: 0x05, down: true },
+            ]
+        );
+
+        // Press ScrollLock again while 0x05 is held -> releases 0x05 on peer and toggles OFF.
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, true)));
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, false)));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![Msg::Key { hid: 0x05, down: false }]);
+        assert!(!core.status().keyboard_to_peer);
+        assert_eq!(core.using_peer(), None);
+        // Releasing 0x05 locally is swallowed instead of leaking an orphan KeyUp.
+        assert!(core.on_local_input(key(0x05, false)));
+        // Subsequent typing stays local.
+        assert!(!core.on_local_input(key(0x04, true)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn pinned_keyboard_survives_local_mouse_motion_and_clicks() {
+        let (core, rx) = connected_with_hotkey("ScrollLock", true);
+        {
+            let mut st = core.st.lock().unwrap();
+            st.displays = vec![Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }];
+            st.displays_at = Instant::now();
+        }
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, true)));
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, false)));
+
+        assert!(!core.on_local_input(LocalEvent::Move { x: 500.0, y: 500.0, dx: 40.0, dy: 40.0 }));
+        assert!(!core.on_local_input(LocalEvent::Button { button: Button::Left, down: true }));
+        assert!(!core.on_local_input(LocalEvent::Button { button: Button::Left, down: false }));
+        assert!(core.st.lock().unwrap().keyboard_pinned);
+        assert!(core.status().keyboard_to_peer);
+        assert!(core.on_local_input(key(0x04, true)));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![Msg::Key { hid: 0x04, down: true }]);
+    }
+
+    #[test]
+    fn key_held_before_hotkey_still_releases_locally() {
+        let (core, rx) = connected_with_hotkey("ScrollLock", true);
+        // 'w' pressed in Windows game before toggling keyboard to Mac.
+        assert!(!core.on_local_input(key(0x1A, true)));
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, true)));
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, false)));
+        // Releasing 'w' must still reach the local OS and not be forwarded.
+        assert!(!core.on_local_input(key(0x1A, false)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn combo_hotkey_toggles_cleanly_and_swallows_local_modifier_ups() {
+        let (core, rx) = connected_with_hotkey("Ctrl+Alt+K", true);
+        let ctrl_alt = keymap::Modifiers { ctrl: true, alt: true, shift: false, meta: false };
+
+        assert!(!core.on_local_input(key(0xE0, true)));
+        assert!(!core.on_local_input(key(0xE2, true)));
+        assert!(core.on_local_input(LocalEvent::Key { hid: 0x0E, down: true, mods: ctrl_alt }));
+        assert!(core.status().keyboard_to_peer);
+        assert!(core.on_local_input(key(0x0E, false)));
+        // Modifiers pressed before switching must release locally so they don't stick.
+        assert!(!core.on_local_input(key(0xE2, false)));
+        assert!(!core.on_local_input(key(0xE0, false)));
+        assert!(rx.try_recv().is_err());
+
+        // Toggle back off: swallowed modifiers live in `forwarded_keys`, so `mods` on KeyDown may be NONE.
+        assert!(core.on_local_input(key(0xE0, true)));
+        assert!(core.on_local_input(key(0xE2, true)));
+        assert!(core.on_local_input(key(0x0E, true)));
+        assert!(!core.status().keyboard_to_peer);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            vec![
+                Msg::Key { hid: 0xE0, down: true },
+                Msg::Key { hid: 0xE2, down: true },
+                Msg::Key { hid: 0xE2, down: false },
+                Msg::Key { hid: 0xE0, down: false },
+            ]
+        );
+        // Releasing K, Alt, Ctrl locally is swallowed so no orphan KeyUps reach Windows.
+        assert!(core.on_local_input(key(0x0E, false)));
+        assert!(core.on_local_input(key(0xE2, false)));
+        assert!(core.on_local_input(key(0xE0, false)));
+    }
+
+    #[test]
+    fn ctrl_alt_esc_releases_pinned_keyboard() {
+        let (core, rx) = connected_with_hotkey("ScrollLock", true);
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, true)));
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, false)));
+        assert!(core.on_local_input(key(0xE0, true)));
+        assert!(core.on_local_input(key(0xE2, true)));
+        assert!(core.on_local_input(key(keymap::HID_ESCAPE, true)));
+        assert!(!core.status().keyboard_to_peer);
+        assert!(!core.st.lock().unwrap().keyboard_pinned);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            vec![
+                Msg::Key { hid: 0xE0, down: true },
+                Msg::Key { hid: 0xE2, down: true },
+                Msg::Key { hid: 0xE2, down: false },
+                Msg::Key { hid: 0xE0, down: false },
+            ]
+        );
+        assert!(core.on_local_input(key(keymap::HID_ESCAPE, false)));
+        assert!(core.on_local_input(key(0xE2, false)));
+        assert!(core.on_local_input(key(0xE0, false)));
+    }
+
+    #[test]
+    fn focus_message_does_not_clobber_pinned_keyboard() {
+        let (core, _rx) = connected_with_hotkey("ScrollLock", false);
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, true)));
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, false)));
+        core.apply(Msg::Focus);
+        assert!(core.status().keyboard_to_peer);
+        assert!(core.st.lock().unwrap().keyboard_pinned);
+    }
+
+    #[test]
+    fn disconnect_and_reload_clear_pinned_keyboard() {
+        let (core, _rx) = connected_with_hotkey("ScrollLock", true);
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, true)));
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, false)));
+        core.on_disconnect();
+        {
+            let st = core.st.lock().unwrap();
+            assert!(!st.keys_to_peer);
+            assert!(!st.keyboard_pinned);
+            assert!(!st.hotkey_down);
+            assert!(st.swallow_ups.is_empty());
+        }
+
+        core.on_connect(Peer { name: "Mac".into(), os: Os::Mac, side_hint: None, screens: vec![], layout: None, layout_time: 0 });
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, true)));
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, false)));
+        // Same hotkey with keyboard_follows_click = false keeps pinned state intact.
+        core.reload(Config {
+            keyboard_follows_click: false,
+            keyboard_hotkey: "ScrollLock".into(),
+            clipboard: false,
+            ..Config::default()
+        });
+        assert!(core.st.lock().unwrap().keyboard_pinned);
+        // Changing the hotkey releases the pinned keyboard safely.
+        core.reload(Config {
+            keyboard_follows_click: false,
+            keyboard_hotkey: "F13".into(),
+            clipboard: false,
+            ..Config::default()
+        });
+        assert!(!core.st.lock().unwrap().keyboard_pinned);
+        assert!(!core.status().keyboard_to_peer);
     }
 }

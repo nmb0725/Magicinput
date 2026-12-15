@@ -614,6 +614,7 @@ fn status_line(st: &Option<status::Status>) -> String {
     match st {
         None => "Not running".into(),
         Some(s) => match &s.peer {
+            Some(p) if s.keyboard_to_peer => format!("Keyboard → {p}"),
             Some(p) => format!("Connected to {p}"),
             None => "Looking for your other computer…".into(),
         },

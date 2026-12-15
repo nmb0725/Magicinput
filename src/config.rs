@@ -76,6 +76,9 @@ pub struct Config {
     /// This computer's own keyboard has been used, so clicking here never borrows the other
     /// computer's keyboard: each keyboard types on its own computer until the pointer crosses.
     pub has_keyboard: bool,
+    /// Hotkey to toggle sending only this computer's keyboard to the other computer
+    /// (e.g. "ScrollLock", "Ctrl+Alt+K", or "" to disable).
+    pub keyboard_hotkey: String,
     /// Where files AirDropped to this Mac go (Mac only).
     pub airdrop: AirDrop,
     /// Arrangement from the settings window; `None` = auto / `peer_side`.
@@ -106,6 +109,7 @@ impl Default for Config {
             show_tray: false,
             keyboard_follows_click: true,
             has_keyboard: false,
+            keyboard_hotkey: "ScrollLock".into(),
             airdrop: AirDrop::Auto,
             layout: None,
             layout_time: 0,
@@ -310,5 +314,18 @@ mod tests {
         assert_eq!(a.psk(), b.psk());
         assert_eq!(a.group(), b.group());
         assert_eq!(new_code().len(), 9);
+    }
+
+    #[test]
+    fn keyboard_hotkey_defaults_and_roundtrips() {
+        let missing: Config = toml::from_str("").unwrap();
+        assert_eq!(missing.keyboard_hotkey, "ScrollLock");
+
+        for hk in ["Ctrl+Alt+K", ""] {
+            let c = Config { keyboard_hotkey: hk.into(), ..Default::default() };
+            let text = toml::to_string_pretty(&c).unwrap();
+            let back: Config = toml::from_str(&text).unwrap();
+            assert_eq!(back.keyboard_hotkey, hk);
+        }
     }
 }
