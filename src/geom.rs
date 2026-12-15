@@ -178,6 +178,14 @@ pub fn entry_point_at(ds: &[Rect], side: Side, at: f64, inset: f64) -> (f64, f64
     entry_point(ds, side, ((at - u0) / (ulen - 1.0).max(1.0)).clamp(0.0, 1.0), inset)
 }
 
+/// Center of the main display (the one containing `(0, 0)`), or the first display.
+pub fn center(ds: &[Rect]) -> (f64, f64) {
+    let Some(d) = ds.iter().find(|d| d.contains(0.0, 0.0)).or_else(|| ds.first()) else {
+        return (0.0, 0.0);
+    };
+    (d.x + d.w / 2.0, d.y + d.h / 2.0)
+}
+
 /// Clamp a point onto the display nearest to `cur`.
 pub fn clamp_near(ds: &[Rect], cur: (f64, f64), p: (f64, f64)) -> (f64, f64) {
     if in_any(ds, p.0, p.1) {
@@ -304,5 +312,13 @@ mod tests {
         assert_eq!(step(&ds, cur, (0.0, 1.0), Side::Top), Some(cur));
         assert_eq!(step(&ds, cur, (0.0, 1.0), Side::Bottom), None);
         assert_eq!(step(&ds, cur, (0.0, -1.0), Side::Bottom), Some(cur));
+    }
+
+    #[test]
+    fn center_picks_main_display() {
+        assert_eq!(center(&[]), (0.0, 0.0));
+        assert_eq!(center(&[r(0.0, 0.0, 1920.0, 1080.0)]), (960.0, 540.0));
+        let ds = [r(-1920.0, 0.0, 1920.0, 1080.0), r(0.0, 0.0, 2560.0, 1440.0)];
+        assert_eq!(center(&ds), (1280.0, 720.0));
     }
 }

@@ -215,10 +215,14 @@ pub fn grab_begin() {
 
 pub fn grab_end(x: f64, y: f64) {
     GRABBED.store(false, Ordering::SeqCst);
+    show_cursor();
     unsafe {
         SetCursorPos(x as i32, y as i32);
     }
-    show_cursor();
+    // Nudge the pointer (tagged with MAGIC_INFO so our hook ignores it) so Windows immediately
+    // repaints the restored system cursor and unhides it after keyboard input (Ctrl+Alt+Esc).
+    send(&[mouse(1, 0, 0, MOUSEEVENTF_MOVE)]);
+    inject_move(x, y, 0.0, 0.0);
 }
 
 const CURSOR_IDS: [u32; 13] = [

@@ -354,10 +354,7 @@ impl Core {
                             && k.iter().any(|h| keymap::is_ctrl(*h))
                             && k.iter().any(|h| keymap::is_alt(*h))
                         {
-                            info!("Escape hotkey: taking control back");
-                            self.release_forwarded_locked(&mut st);
-                            self.send(Msg::Leave { ratio: 0.5 }); // tells the target to let go
-                            self.come_home(&mut st, 0.5);
+                            self.escape_from_remote(&mut st, platform::grab_end);
                             return true;
                         }
                         if send {
@@ -653,7 +650,7 @@ impl Core {
             }
             Msg::Leave { ratio } => match mode {
                 REMOTE => {
-                    self.come_home(&mut st, ratio);
+                    self.come_home(&mut st, Some(ratio));
                     info!("Back on this computer");
                 }
                 CONTROLLED => {
@@ -870,7 +867,7 @@ impl Core {
         st.keyboard_claimed = false;
         st.forwarded_keys.clear();
         match self.mode.load(Ordering::SeqCst) {
-            REMOTE => self.come_home(&mut st, 0.5),
+            REMOTE => self.come_home(&mut st, None),
             CONTROLLED => {
                 self.release_injected(&mut st);
                 self.mode.store(LOCAL, Ordering::SeqCst);
@@ -883,15 +880,26 @@ impl Core {
         }
     }
 
-    /// Controller side: stop forwarding and put the cursor back at our edge.
-    fn come_home(&self, st: &mut State, ratio: f64) {
+    fn come_home_pos(&self, st: &mut State, ratio: Option<f64>) -> (f64, f64) {
         let ds = self.displays(st);
-        let p = match st.placement {
-            Some(pl) if pl.side == st.active_side => {
-                geom::entry_point_at(&ds, pl.side, pl.offset + ratio * pl.length, 2.0)
-            }
-            _ => geom::entry_point(&ds, st.active_side, ratio, 2.0),
-        };
+        match ratio {
+            Some(ratio) => match st.placement {
+                Some(pl) if pl.side == st.active_side => {
+                    geom::entry_point_at(&ds, pl.side, pl.offset + ratio * pl.length, 2.0)
+                }
+                _ => geom::entry_point(&ds, st.active_side, ratio, 2.0),
+            },
+            None => geom::center(&ds),
+        }
+    }
+
+    /// Controller side: stop forwarding and put the cursor back on this computer.
+    fn come_home(&self, st: &mut State, ratio: Option<f64>) {
+        self.come_home_with(st, ratio, platform::grab_end);
+    }
+
+    fn come_home_with(&self, st: &mut State, ratio: Option<f64>, grab_end: impl FnOnce(f64, f64)) {
+        let p = self.come_home_pos(st, ratio);
         self.release_forwarded_locked(st);
         self.mode.store(LOCAL, Ordering::SeqCst);
         st.last_switch = Instant::now();
@@ -904,7 +912,16 @@ impl Core {
         st.copy_key_down = false;
         st.copy_taps.reset();
         st.keyboard_claimed = false;
-        platform::grab_end(p.0, p.1);
+        grab_end(p.0, p.1);
+    }
+
+    fn escape_from_remote(&self, st: &mut State, grab_end: impl FnOnce(f64, f64)) {
+        info!("Escape hotkey: taking control back");
+        let swallow: Vec<u16> = st.forwarded_keys.iter().copied().collect();
+        self.release_forwarded_locked(st);
+        self.send(Msg::Leave { ratio: 0.5 }); // tells the target to let go
+        self.come_home_with(st, None, grab_end);
+        st.swallow_ups.extend(swallow);
     }
 
     /// This computer was clicked with its own mouse or trackpad: from now on the other computer's
@@ -990,7 +1007,7 @@ impl Core {
         if mode == REMOTE {
             // Both pushed at once; let theirs win and give ours back.
             self.release_forwarded_locked(st);
-            self.come_home(st, 0.5);
+            self.come_home(st, Some(0.5));
         }
         self.release_injected(st);
         if st.keys_to_peer {
@@ -1545,5 +1562,40 @@ mod tests {
 
         assert!(frx.try_recv().is_ok());
         assert!(frx.try_recv().is_err());
+    }
+
+    #[test]
+    fn escape_from_remote_centers_cursor_and_swallows_key_ups() {
+        let (core, rx) = connected_with_hotkey("ScrollLock", true);
+        {
+            let mut st = core.st.lock().unwrap();
+            st.displays = vec![
+                Rect { x: -1920.0, y: 0.0, w: 1920.0, h: 1080.0 },
+                Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1440.0 },
+            ];
+            st.displays_at = Instant::now();
+        }
+        core.mode.store(REMOTE, Ordering::SeqCst);
+        assert!(core.on_local_input(key(0xE0, true)));
+        assert!(core.on_local_input(key(0xE2, true)));
+
+        let mut captured = None;
+        {
+            let mut st = core.st.lock().unwrap();
+            st.forwarded_keys.insert(keymap::HID_ESCAPE);
+            core.escape_from_remote(&mut st, |x, y| captured = Some((x, y)));
+        }
+
+        assert_eq!(captured, Some((1280.0, 720.0)));
+        assert_eq!(core.mode.load(Ordering::SeqCst), LOCAL);
+
+        let msgs: Vec<Msg> = rx.try_iter().collect();
+        assert!(msgs.contains(&Msg::Leave { ratio: 0.5 }));
+        for hid in [keymap::HID_ESCAPE, 0xE2, 0xE0] {
+            assert!(msgs.contains(&Msg::Key { hid, down: false }));
+            assert!(core.on_local_input(key(hid, false)), "KeyUp for {hid:#x} must be swallowed");
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(!core.on_local_input(key(0x04, true)));
     }
 }

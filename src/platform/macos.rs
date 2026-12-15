@@ -454,12 +454,16 @@ pub fn grab_begin() {
 
 pub fn grab_end(x: f64, y: f64) {
     autoreleasepool(|_| unsafe {
-        CGWarpMouseCursorPosition(CGPoint { x, y });
         CGAssociateMouseAndMouseCursorPosition(1);
         if HIDDEN.swap(false, Ordering::SeqCst) {
             CGDisplayShowCursor(CGMainDisplayID());
         }
+        CGWarpMouseCursorPosition(CGPoint { x, y });
     });
+    // Post a tiny synthetic move (tagged MAGIC so our tap ignores it) to wake WindowServer's
+    // cursor sprite immediately, including when hidden by keyboard input (Control+Option+Esc).
+    inject_move(x + 1.0, y, 1.0, 0.0);
+    inject_move(x, y, -1.0, 0.0);
 }
 
 unsafe fn post(e: Ref, flags: u64) {
