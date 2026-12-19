@@ -1,6 +1,6 @@
 //! OS-specific input capture and injection. Each backend exposes the same free functions:
 //! `init`, `run_capture`, `cleanup`, `displays`, `displays_asleep`, `cursor_clip`,
-//! `any_mouse_button_down`, `warp`, `grab_begin`, `grab_end`, `inject_move`, `inject_button`,
+//! `any_mouse_button_down`, `is_key_down`, `warp`, `grab_begin`, `grab_end`, `inject_move`, `inject_button`,
 //! `inject_wheel`, `inject_key`, `defer_release`, `idle_ms`, `reveal`, `clipboard_seq`,
 //! `clipboard_files`, `set_clipboard_files`.
 

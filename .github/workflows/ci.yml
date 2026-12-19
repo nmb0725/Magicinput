@@ -5,18 +5,26 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      target:
+        description: Platforms to build and test
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+          - macos
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    name: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  windows:
+    name: windows-latest
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.target != 'macos') ||
+      (github.event_name != 'workflow_dispatch' && !contains(github.event.head_commit.message, '[mac-only]'))
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -26,7 +34,6 @@ jobs:
       - name: Build release
         run: cargo build --release --locked
       - name: Stage Windows artifacts
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
@@ -34,8 +41,27 @@ jobs:
           $dll = Get-ChildItem -Path target/release/build -Filter WebView2Loader.dll -Recurse | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (-not $dll) { throw "WebView2Loader.dll (x64) not found" }
           Copy-Item $dll.FullName dist/windows/
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: magicinput-windows
+          path: dist/windows/
+
+  macos:
+    name: macos-latest
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.target != 'windows') ||
+      (github.event_name != 'workflow_dispatch' && !contains(github.event.head_commit.message, '[win-only]'))
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked
+      - name: Build release
+        run: cargo build --release --locked
       - name: Stage macOS artifacts
-        if: runner.os == 'macOS'
         run: |
           APP=dist/MagicInput.app
           VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
@@ -64,14 +90,7 @@ jobs:
           codesign --force --sign - "$APP"
           cp target/release/magicinput dist/magicinput
           tar -czf dist/magicinput-macos.tar.gz -C dist MagicInput.app magicinput
-      - name: Upload Windows artifacts
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: magicinput-windows
-          path: dist/windows/
       - name: Upload macOS artifacts
-        if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
           name: magicinput-macos

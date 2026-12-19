@@ -181,6 +181,8 @@ struct State {
     local_motion: f64,
     local_motion_at: Instant,
     local_buttons: HashSet<Button>,
+    /// Keys currently held locally (controller side), so auto-repeats after crossing are ignored.
+    local_keys: HashSet<u16>,
     /// Keys we are forwarding (controller side), to spot the escape hotkey.
     forwarded_keys: HashSet<u16>,
     /// The other computer was clicked last: our keyboard types there (see `claim_keyboard`).
@@ -264,6 +266,7 @@ impl Core {
                 local_motion: 0.0,
                 local_motion_at: long_ago,
                 local_buttons: HashSet::new(),
+                local_keys: HashSet::new(),
                 forwarded_keys: HashSet::new(),
                 keys_to_peer: false,
                 keyboard_hotkey,
@@ -401,9 +404,13 @@ impl Core {
                     LocalEvent::Wheel { dx, dy } => self.send(Msg::Wheel { dx, dy }),
                     LocalEvent::Key { hid, down, .. } => {
                         let send = if down {
+                            if st.local_keys.contains(&hid) {
+                                // Still held from before crossing over (auto-repeat): don't forward or claim it.
+                                return true;
+                            }
                             let newly_pressed = st.forwarded_keys.insert(hid);
                             !(keymap::is_modifier(hid) && !newly_pressed)
-                        } else if !st.forwarded_keys.remove(&hid) {
+                        } else if st.local_keys.remove(&hid) || !st.forwarded_keys.remove(&hid) {
                             // Pressed before crossing over: let it come up here.
                             return false;
                         } else {
@@ -473,6 +480,7 @@ impl Core {
                                     st.keys_to_peer = true;
                                     st.keyboard_pinned = true;
                                     st.local_motion = 0.0;
+                                    reconcile_local_keys(&mut st);
                                     let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
                                     info!("Keyboard → {name} (hotkey)");
                                     drop(st);
@@ -484,9 +492,12 @@ impl Core {
                         }
                         if st.keys_to_peer {
                             let send = if down {
+                                if st.local_keys.contains(&hid) {
+                                    return true;
+                                }
                                 let newly_pressed = st.forwarded_keys.insert(hid);
                                 !(keymap::is_modifier(hid) && !newly_pressed)
-                            } else if !st.forwarded_keys.remove(&hid) {
+                            } else if st.local_keys.remove(&hid) || !st.forwarded_keys.remove(&hid) {
                                 // Pressed before the keyboard moved over: let it come up here.
                                 return false;
                             } else {
@@ -506,6 +517,11 @@ impl Core {
                                 self.send(Msg::Key { hid, down });
                             }
                             return true;
+                        }
+                        if down {
+                            st.local_keys.insert(hid);
+                        } else {
+                            st.local_keys.remove(&hid);
                         }
                         let newly_pressed = if hid == keymap::HID_C {
                             if down { !std::mem::replace(&mut st.copy_key_down, true) } else { false }
@@ -585,6 +601,13 @@ impl Core {
                 false
             }
             _ => {
+                if let LocalEvent::Key { hid, down, .. } = ev {
+                    if down {
+                        st.local_keys.insert(hid);
+                    } else {
+                        st.local_keys.remove(&hid);
+                    }
+                }
                 // Being controlled, and someone uses this computer's own mouse or keyboard: they
                 // want it back. Hand control home (the other computer's pointer returns to its
                 // edge), so from here they can also cross over with this mouse. Small jitters
@@ -796,6 +819,7 @@ impl Core {
                 st.local_motion = 0.0;
                 st.keys_to_peer = self.cfg.read().unwrap().keyboard_follows_click;
                 if st.keys_to_peer {
+                    reconcile_local_keys(&mut st);
                     let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
                     info!("Keyboard → {name} (it was clicked last)");
                 }
@@ -987,6 +1011,7 @@ impl Core {
         if st.keys_to_peer && !st.forwarded_keys.is_empty() {
             self.keyboard_home(st);
         }
+        reconcile_local_keys(st);
         self.mode.store(REMOTE, Ordering::SeqCst);
         st.push = 0.0;
         st.local_buttons.clear();
@@ -1269,6 +1294,27 @@ fn key_here(hid: u16, swap_ctrl_cmd: bool, peer_os: Option<Os>) -> u16 {
         Some(os) if swap_ctrl_cmd && os != Os::current() => keymap::swap_ctrl_gui(hid),
         _ => hid,
     }
+}
+
+/// Reconcile `local_keys` against the OS key state so stale entries are pruned and modifiers
+/// already held across a transition (even if their initial press was missed) are tracked.
+fn reconcile_local_keys_with(st: &mut State, is_key_down: impl Fn(u16) -> Option<bool>) {
+    st.local_keys.retain(|&hid| is_key_down(hid) != Some(false));
+    for hid in 0xE0..=0xE7 {
+        if !st.forwarded_keys.contains(&hid)
+            && !st.swallow_ups.contains(&hid)
+            && is_key_down(hid) == Some(true)
+        {
+            st.local_keys.insert(hid);
+        }
+    }
+}
+
+fn reconcile_local_keys(st: &mut State) {
+    #[cfg(not(test))]
+    reconcile_local_keys_with(st, platform::is_key_down);
+    #[cfg(test)]
+    let _ = st;
 }
 
 /// This computer's own mouse moved on purpose (`TAKE_OVER_MOTION` within half a second), not
@@ -1868,5 +1914,100 @@ mod tests {
         assert!(core.handle_raw_edge_push(0.0, 720.0, -50.0, 0.0, None, now).is_none());
         assert_eq!(core.mode.load(Ordering::SeqCst), LOCAL);
         assert_eq!(core.st.lock().unwrap().push, 0.0);
+    }
+
+    #[test]
+    fn remote_ignores_auto_repeat_and_releases_key_held_before_crossing() {
+        let (core, rx) = connected_with_hotkey("ScrollLock", true);
+        let ds = vec![Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1440.0 }];
+        assert!(!core.on_local_input(key(0xE0, true)));
+        {
+            let mut st = core.st.lock().unwrap();
+            st.displays = ds.clone();
+            st.displays_at = Instant::now();
+            core.enter_remote_locked(&mut st, &ds, 0.0, 720.0, Side::Left);
+        }
+        // Auto-repeats while still held from before crossing are swallowed without forwarding.
+        assert!(core.on_local_input(key(0xE0, true)));
+        assert!(core.on_local_input(key(0xE0, true)));
+        assert!(rx.try_recv().is_err());
+        // Releasing must pass through to the local OS and not forward to the peer.
+        assert!(!core.on_local_input(key(0xE0, false)));
+        assert!(rx.try_recv().is_err());
+        // Subsequent press/release in REMOTE forwards normally.
+        assert!(core.on_local_input(key(0xE0, true)));
+        assert!(core.on_local_input(key(0xE0, false)));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            vec![Msg::Key { hid: 0xE0, down: true }, Msg::Key { hid: 0xE0, down: false }]
+        );
+    }
+
+    #[test]
+    fn keys_to_peer_ignores_auto_repeat_and_releases_pre_hotkey_modifier() {
+        let (core, rx) = connected_with_hotkey("ScrollLock", true);
+        assert!(!core.on_local_input(key(0xE0, true)));
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, true)));
+        assert!(core.on_local_input(key(keymap::HID_SCROLL_LOCK, false)));
+        assert!(core.status().keyboard_to_peer);
+        // Auto-repeat while held from before switching keyboard to peer is ignored.
+        assert!(core.on_local_input(key(0xE0, true)));
+        assert!(rx.try_recv().is_err());
+        // Releasing returns to the local OS without forwarding.
+        assert!(!core.on_local_input(key(0xE0, false)));
+        assert!(rx.try_recv().is_err());
+        // New press/release forwards to peer.
+        assert!(core.on_local_input(key(0xE0, true)));
+        assert!(core.on_local_input(key(0xE0, false)));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            vec![Msg::Key { hid: 0xE0, down: true }, Msg::Key { hid: 0xE0, down: false }]
+        );
+    }
+
+    #[test]
+    fn reconcile_local_keys_prunes_stale_and_seeds_held_modifiers() {
+        let (core, _rx) = connected_with_hotkey("ScrollLock", true);
+        let mut st = core.st.lock().unwrap();
+        st.local_keys.insert(0xE3);
+        st.local_keys.insert(0x0F);
+        st.swallow_ups.insert(0xE2);
+        reconcile_local_keys_with(&mut st, |hid| match hid {
+            0xE0 | 0xE2 => Some(true),
+            0xE3 | 0x0F => Some(false),
+            _ => Some(false),
+        });
+        assert!(!st.local_keys.contains(&0xE3));
+        assert!(!st.local_keys.contains(&0x0F));
+        assert!(st.local_keys.contains(&0xE0));
+        assert!(!st.local_keys.contains(&0xE2));
+    }
+
+    #[test]
+    fn controlled_takeover_tracks_local_key_across_subsequent_crossing() {
+        let (core, rx) = connected_with_hotkey("ScrollLock", true);
+        let ds = vec![Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1440.0 }];
+        {
+            let mut st = core.st.lock().unwrap();
+            st.displays = ds.clone();
+            st.displays_at = Instant::now();
+        }
+        core.mode.store(CONTROLLED, Ordering::SeqCst);
+        assert!(!core.on_local_input(key(0xE0, true)));
+        assert_eq!(core.mode.load(Ordering::SeqCst), LOCAL);
+        while rx.try_recv().is_ok() {}
+        {
+            let mut st = core.st.lock().unwrap();
+            core.enter_remote_locked(&mut st, &ds, 0.0, 720.0, Side::Left);
+        }
+        assert!(core.on_local_input(key(0xE0, true)));
+        assert!(rx.try_recv().is_err());
+        assert!(!core.on_local_input(key(0xE0, false)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn platform_is_key_down_returns_none_for_unmapped_hid() {
+        assert_eq!(platform::is_key_down(0xFFFF), None);
     }
 }

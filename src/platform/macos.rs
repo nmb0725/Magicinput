@@ -69,6 +69,7 @@ unsafe extern "C" {
     fn CGEventSourceCreate(state: i32) -> Ref;
     fn CGEventSourceSetLocalEventsSuppressionInterval(source: Ref, seconds: f64);
     fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+    fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
 
     fn CGWarpMouseCursorPosition(p: CGPoint) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
@@ -442,6 +443,12 @@ pub fn cursor_clip() -> Option<Rect> {
 /// Always `true` on macOS so state tracking stays purely event-driven.
 pub fn any_mouse_button_down() -> bool {
     true
+}
+
+/// Whether a physical key (HID usage) is currently held down on macOS, if mappable.
+pub fn is_key_down(hid: u16) -> Option<bool> {
+    let code = keymap::mac_from_hid(hid)?;
+    Some(autoreleasepool(|_| unsafe { CGEventSourceKeyState(1, code) }))
 }
 
 pub fn warp(x: f64, y: f64) {

@@ -332,6 +332,31 @@ pub fn any_mouse_button_down() -> bool {
         .any(|vk| unsafe { GetAsyncKeyState(vk as i32) < 0 })
 }
 
+/// Whether a physical key (HID usage) is currently held down on Windows, if mappable.
+pub fn is_key_down(hid: u16) -> Option<bool> {
+    let vk: u16 = match hid {
+        0xE0 => VK_LCONTROL,
+        0xE1 => VK_LSHIFT,
+        0xE2 => VK_LMENU,
+        0xE3 => VK_LWIN,
+        0xE4 => VK_RCONTROL,
+        0xE5 => VK_RSHIFT,
+        0xE6 => VK_RMENU,
+        0xE7 => VK_RWIN,
+        keymap::HID_PAUSE => VK_PAUSE,
+        keymap::HID_SCROLL_LOCK => VK_SCROLL,
+        _ => {
+            let sc = keymap::win_from_hid(hid)?;
+            let vk = unsafe { MapVirtualKeyW(sc as u32, MAPVK_VSC_TO_VK_EX) };
+            if vk == 0 {
+                return None;
+            }
+            vk as u16
+        }
+    };
+    Some(unsafe { GetAsyncKeyState(vk as i32) < 0 })
+}
+
 pub fn warp(x: f64, y: f64) {
     unsafe {
         SetCursorPos(x as i32, y as i32);
