@@ -33,6 +33,9 @@ const TAKE_OVER_MOTION: f64 = 24.0;
 /// In auto mode (no side configured) you have to push this far past the edge, so brushing
 /// against it doesn't switch computers.
 const AUTO_PUSH: f64 = 120.0;
+/// Raw mouse delta (counts) required when pushing against a clipped edge with a known side.
+#[cfg_attr(not(windows), allow(dead_code))]
+const RAW_CLIPPED_PUSH: f64 = 12.0;
 /// Maximum interval between consecutive `Ctrl+C` / `Cmd+C` taps to trigger file transfer.
 const COPY_TAP_GAP: Duration = Duration::from_millis(500);
 /// Minimum cooldown after triggering a clipboard file send before another can start.
@@ -201,6 +204,10 @@ struct State {
     injected_buttons: HashSet<Button>,
     cur: (f64, f64),
     last_switch: Instant,
+    /// Last time the low-level mouse hook saw outward motion right at a crossing edge.
+    ll_edge_at: Instant,
+    /// Last time passive Raw Input accumulated push against a clipped crossing edge.
+    raw_push_at: Instant,
     displays: Vec<Rect>,
     displays_at: Instant,
     last_clipboard: Option<String>,
@@ -270,6 +277,8 @@ impl Core {
                 injected_buttons: HashSet::new(),
                 cur: (0.0, 0.0),
                 last_switch: long_ago,
+                ll_edge_at: long_ago,
+                raw_push_at: long_ago,
                 displays: Vec::new(),
                 displays_at: long_ago,
                 last_clipboard: None,
@@ -279,6 +288,11 @@ impl Core {
 
     pub fn is_remote(&self) -> bool {
         self.mode.load(Ordering::SeqCst) == REMOTE
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn is_local(&self) -> bool {
+        self.mode.load(Ordering::SeqCst) == LOCAL
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used by the AirDrop relay
@@ -508,6 +522,9 @@ impl Core {
                         if st.keys_to_peer && !st.keyboard_pinned && deliberate_motion(&mut st, dx, dy) {
                             self.keyboard_home(&mut st);
                         }
+                        if !st.local_buttons.is_empty() && !platform::any_mouse_button_down() {
+                            st.local_buttons.clear();
+                        }
                         if st.peer.is_none()
                             || !st.local_buttons.is_empty()
                             || st.last_switch.elapsed() < Duration::from_millis(300)
@@ -516,6 +533,7 @@ impl Core {
                             return false;
                         }
                         let ds = self.displays(&mut st);
+                        let clip = platform::cursor_clip();
                         let placement = st.placement;
                         let candidates = match (placement, st.side) {
                             (Some(p), _) => vec![p.side],
@@ -535,40 +553,26 @@ impl Core {
                         // With an arrangement, only the stretch of edge that touches the other
                         // computer's screen leads there.
                         let touches = |s: Side| placement.is_none_or(|p| p.contains(geom::along(x, y, s)));
-                        let hit = candidates.into_iter().find(|&s| {
-                            (outward(s) > 0.0 || clamped_push) && geom::at_edge(&ds, x, y, s) && touches(s)
+                        let at_candidate = |s: Side| geom::at_edge_with_clip(&ds, clip, x, y, s) && touches(s);
+                        let hit = candidates.iter().copied().find(|&s| {
+                            (outward(s) > 0.0 || clamped_push) && at_candidate(s)
                         });
                         let Some(side) = hit else {
-                            st.push = 0.0;
+                            // Keep raw push accumulated between WM_INPUT packets when a clamped
+                            // edge move carries tiny parallel jitter (e.g. dx == 0, dy == 1).
+                            if !(cfg!(windows) && candidates.iter().copied().any(|s| outward(s) >= 0.0 && at_candidate(s))) {
+                                st.push = 0.0;
+                            }
                             return false;
                         };
+                        if outward(side) > 0.0 {
+                            st.ll_edge_at = Instant::now();
+                        }
                         st.push += if clamped_push { 8.0 } else { outward(side) };
                         if placement.is_none() && st.side.is_none() && st.push < AUTO_PUSH {
                             return false;
                         }
-                        let ratio = match placement {
-                            Some(p) => ((geom::along(x, y, side) - p.offset) / p.length).clamp(0.0, 1.0),
-                            None => geom::ratio_on_side(&ds, x, y, side),
-                        };
-                        if st.keys_to_peer && !st.forwarded_keys.is_empty() {
-                            self.keyboard_home(&mut st);
-                        }
-                        self.mode.store(REMOTE, Ordering::SeqCst);
-                        st.push = 0.0;
-                        st.local_buttons.clear();
-                        st.keys_to_peer = false;
-                        st.keyboard_pinned = false;
-                        st.hotkey_down = false;
-                        st.swallow_ups.clear();
-                        st.copy_key_down = false;
-                        st.copy_taps.reset();
-                        st.keyboard_claimed = false;
-                        let release = take_injected(&mut st);
-                        st.active_side = side;
-                        st.last_switch = Instant::now();
-                        st.forwarded_keys.clear();
-                        let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
-                        info!("→ controlling {name} (via the {} edge)", format!("{side:?}").to_lowercase());
+                        let (ratio, release) = self.enter_remote_locked(&mut st, &ds, x, y, side);
                         drop(st);
                         release.run_deferred();
                         platform::grab_begin();
@@ -887,19 +891,127 @@ impl Core {
         self.update_placement(&mut st);
     }
 
+    /// Called from the passive Windows Raw Input listener when a physical mouse moves.
+    /// Catches outward pushes against a game's `ClipCursor` edge even when `WH_MOUSE_LL`
+    /// coordinates stay clamped with small parallel jitter.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn on_raw_edge_push(&self, x: f64, y: f64, dx: f64, dy: f64) -> bool {
+        let Some((ratio, side, release)) =
+            self.handle_raw_edge_push(x, y, dx, dy, platform::cursor_clip(), Instant::now())
+        else {
+            return false;
+        };
+        release.run_deferred();
+        platform::grab_begin();
+        self.send(Msg::Enter { ratio, side });
+        self.share_clipboard();
+        true
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn handle_raw_edge_push(
+        &self,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        clip: Option<Rect>,
+        now: Instant,
+    ) -> Option<(f64, Side, Release)> {
+        if self.mode.load(Ordering::SeqCst) != LOCAL {
+            return None;
+        }
+        let mut st = self.st.lock().unwrap();
+        if self.mode.load(Ordering::SeqCst) != LOCAL {
+            return None;
+        }
+        if !st.local_buttons.is_empty() && !platform::any_mouse_button_down() {
+            st.local_buttons.clear();
+        }
+        if st.peer.is_none()
+            || !st.local_buttons.is_empty()
+            || now.saturating_duration_since(st.last_switch) < Duration::from_millis(300)
+        {
+            st.push = 0.0;
+            return None;
+        }
+        // Normal desktop WH_MOUSE_LL already saw unclamped outward motion; avoid double-counting.
+        if now.saturating_duration_since(st.ll_edge_at) < Duration::from_millis(50) {
+            return None;
+        }
+        let ds = self.displays(&mut st);
+        let placement = st.placement;
+        let candidates = match (placement, st.side) {
+            (Some(p), _) => vec![p.side],
+            (None, Some(s)) => vec![s],
+            (None, None) => vec![Side::Left, Side::Right],
+        };
+        let touches = |s: Side| placement.is_none_or(|p| p.contains(geom::along(x, y, s)));
+        let Some(side) = candidates
+            .into_iter()
+            .find(|&s| geom::at_edge_with_clip(&ds, clip, x, y, s) && touches(s))
+        else {
+            st.push = 0.0;
+            return None;
+        };
+        if now.saturating_duration_since(st.raw_push_at) > Duration::from_millis(250) {
+            st.push = 0.0;
+        }
+        let (out, along) = match side {
+            Side::Left => (-dx, dy.abs()),
+            Side::Right => (dx, dy.abs()),
+            Side::Top => (-dy, dx.abs()),
+            Side::Bottom => (dy, dx.abs()),
+        };
+        if out <= 0.0 || out < along {
+            if out < 0.0 || along > out * 2.0 {
+                st.push = 0.0;
+            }
+            return None;
+        }
+        st.raw_push_at = now;
+        st.push += out;
+        let threshold = if placement.is_none() && st.side.is_none() { AUTO_PUSH } else { RAW_CLIPPED_PUSH };
+        if st.push < threshold {
+            return None;
+        }
+        let (ratio, release) = self.enter_remote_locked(&mut st, &ds, x, y, side);
+        Some((ratio, side, release))
+    }
+
+    fn enter_remote_locked(&self, st: &mut State, ds: &[Rect], x: f64, y: f64, side: Side) -> (f64, Release) {
+        let ratio = match st.placement {
+            Some(p) => ((geom::along(x, y, side) - p.offset) / p.length).clamp(0.0, 1.0),
+            None => geom::ratio_on_side(ds, x, y, side),
+        };
+        if st.keys_to_peer && !st.forwarded_keys.is_empty() {
+            self.keyboard_home(st);
+        }
+        self.mode.store(REMOTE, Ordering::SeqCst);
+        st.push = 0.0;
+        st.local_buttons.clear();
+        st.keys_to_peer = false;
+        st.keyboard_pinned = false;
+        st.hotkey_down = false;
+        st.swallow_ups.clear();
+        st.copy_key_down = false;
+        st.copy_taps.reset();
+        st.keyboard_claimed = false;
+        let release = take_injected(st);
+        st.active_side = side;
+        st.last_switch = Instant::now();
+        st.forwarded_keys.clear();
+        let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        info!("→ controlling {name} (via the {} edge)", format!("{side:?}").to_lowercase());
+        (ratio, release)
+    }
+
     /// Where the other computer sits, in this computer's (native) coordinates.
     fn update_placement(&self, st: &mut State) {
         let cfg = self.cfg.read().unwrap();
         st.placement = cfg.layout.as_ref().and_then(|l| {
-            let p = l.placement();
-            let p = if l.owner == cfg.id {
-                p
-            } else {
-                // Arranged on the other computer: see it from here.
-                let owner = geom::union(&l.owner_screens)?;
-                let mine = geom::union(&platform::logical_displays())?;
-                p.mirrored(&owner, &mine)
-            };
+            let peer = st.peer.as_ref().map(|p| p.screens.as_slice()).unwrap_or_default();
+            let p = l.placement_here(&cfg.id, &platform::logical_displays(), peer)?;
             Some(p.scaled(platform::pointer_scale()))
         });
         if let Some(p) = st.placement {
@@ -1062,7 +1174,11 @@ impl Core {
             let fresh = platform::displays();
             // Keep the last known geometry if all displays temporarily vanish (e.g. display sleep).
             if !fresh.is_empty() {
+                let changed = st.displays != fresh;
                 st.displays = fresh;
+                if changed {
+                    self.update_placement(st);
+                }
             }
             st.displays_at = Instant::now();
         }
@@ -1665,5 +1781,71 @@ mod tests {
         }
         assert!(rx.try_recv().is_err());
         assert!(!core.on_local_input(key(0x04, true)));
+    }
+
+    #[test]
+    fn raw_edge_push_crosses_clipped_fullscreen_edge_with_vertical_jitter() {
+        let (core, _rx) = connected_with_hotkey("ScrollLock", true);
+        let clip = Some(Rect { x: 1.0, y: 1.0, w: 2558.0, h: 1438.0 });
+        {
+            let mut st = core.st.lock().unwrap();
+            st.displays = vec![Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1440.0 }];
+            st.displays_at = Instant::now();
+            st.side = Some(Side::Left);
+        }
+        let t0 = Instant::now();
+        let res1 = core.handle_raw_edge_push(1.0, 720.0, -8.0, 2.0, clip, t0);
+        assert!(res1.is_none());
+        assert_eq!(core.st.lock().unwrap().push, 8.0);
+        // Simulate clamped WH_MOUSE_LL move carrying 1px vertical jitter between raw packets.
+        assert!(!core.on_local_input(LocalEvent::Move { x: 1.0, y: 721.0, dx: 0.0, dy: 1.0 }));
+        if cfg!(windows) {
+            assert_eq!(core.st.lock().unwrap().push, 8.0);
+        } else {
+            core.st.lock().unwrap().push = 8.0;
+        }
+
+        let res2 = core.handle_raw_edge_push(1.0, 721.0, -8.0, 2.0, clip, t0 + Duration::from_millis(16));
+        let Some((_ratio, side, _release)) = res2 else {
+            panic!("expected clipped raw edge push to enter REMOTE");
+        };
+        assert_eq!(side, Side::Left);
+        assert_eq!(core.mode.load(Ordering::SeqCst), REMOTE);
+    }
+
+    #[test]
+    fn raw_edge_push_ignores_center_locked_3d_camera_and_scrollbar_sliding() {
+        let (core, _rx) = connected_with_hotkey("ScrollLock", true);
+        let clip = Some(Rect { x: 1.0, y: 1.0, w: 2558.0, h: 1438.0 });
+        {
+            let mut st = core.st.lock().unwrap();
+            st.displays = vec![Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1440.0 }];
+            st.displays_at = Instant::now();
+            st.side = Some(Side::Right);
+        }
+        let t0 = Instant::now();
+        // Cursor locked near screen center while rotating a 3D camera.
+        assert!(core.handle_raw_edge_push(1280.0, 720.0, 500.0, 0.0, clip, t0).is_none());
+        // Vertical scrolling / dragging along the right edge must not cross.
+        assert!(core.handle_raw_edge_push(2558.0, 720.0, 1.0, 20.0, clip, t0 + Duration::from_millis(16)).is_none());
+        assert_eq!(core.mode.load(Ordering::SeqCst), LOCAL);
+        assert_eq!(core.st.lock().unwrap().push, 0.0);
+    }
+
+    #[test]
+    fn raw_edge_push_does_not_double_count_when_hook_sees_outward_motion() {
+        let (core, _rx) = connected_with_hotkey("ScrollLock", true);
+        {
+            let mut st = core.st.lock().unwrap();
+            st.displays = vec![Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1440.0 }];
+            st.displays_at = Instant::now();
+            st.side = Some(Side::Left);
+            st.ll_edge_at = Instant::now();
+            st.push = 0.0;
+        }
+        let now = Instant::now();
+        assert!(core.handle_raw_edge_push(0.0, 720.0, -50.0, 0.0, None, now).is_none());
+        assert_eq!(core.mode.load(Ordering::SeqCst), LOCAL);
+        assert_eq!(core.st.lock().unwrap().push, 0.0);
     }
 }

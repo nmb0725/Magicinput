@@ -1,16 +1,21 @@
 //! Windows backend: low-level hooks for capture, SendInput for injection.
 
+use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crossbeam_channel::{Sender, unbounded};
 
-use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::{MAGIC, core};
@@ -74,6 +79,8 @@ pub fn run_capture() -> Result<(), String> {
         if m.is_null() || k.is_null() {
             return Err("could not install input hooks".into());
         }
+        // Keep the message-only raw-input sink alive for the lifetime of this capture loop.
+        let _raw_hwnd = init_raw_mouse(module);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -81,6 +88,79 @@ pub fn run_capture() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+unsafe extern "system" fn raw_input_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if msg == WM_INPUT && !GRABBED.load(Ordering::SeqCst) && core().is_local() {
+            let mut raw: RAWINPUT = std::mem::zeroed();
+            let mut size = size_of::<RAWINPUT>() as u32;
+            let got = GetRawInputData(
+                lparam as HRAWINPUT,
+                RID_INPUT,
+                (&mut raw as *mut RAWINPUT).cast::<c_void>(),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            );
+            if got != u32::MAX
+                && (got as usize) >= size_of::<RAWINPUTHEADER>()
+                && raw.header.dwType == RIM_TYPEMOUSE
+                && !raw.header.hDevice.is_null()
+            {
+                let m = raw.data.mouse;
+                if (m.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (m.lLastX != 0 || m.lLastY != 0) {
+                    let mut cur = POINT { x: 0, y: 0 };
+                    if GetCursorPos(&mut cur) != 0 {
+                        core().on_raw_edge_push(cur.x as f64, cur.y as f64, m.lLastX as f64, m.lLastY as f64);
+                    }
+                }
+            }
+            return 0;
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// Register a passive message-only Raw Input mouse listener so we can still see unclamped
+/// hardware deltas when a fullscreen game pins the cursor via `ClipCursor`.
+fn init_raw_mouse(module: HMODULE) -> HWND {
+    let class: Vec<u16> = "MagicInputRawMouse\0".encode_utf16().collect();
+    unsafe {
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(raw_input_wnd_proc);
+        wc.hInstance = module;
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            module,
+            null(),
+        );
+        if hwnd.is_null() {
+            log::warn!("Could not create Raw Input message window for clipped-cursor edge pushes");
+            return null_mut();
+        }
+        let dev = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        if RegisterRawInputDevices(&dev, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+            log::warn!("Could not register Raw Input mouse sink for clipped-cursor edge pushes");
+            return null_mut();
+        }
+        hwnd
+    }
 }
 
 pub fn cleanup() {
@@ -229,6 +309,29 @@ pub fn displays_asleep() -> bool {
     false
 }
 
+/// Current Windows cursor confinement rectangle (`ClipCursor`), in physical screen pixels.
+pub fn cursor_clip() -> Option<Rect> {
+    let mut r = RECT::default();
+    unsafe {
+        if GetClipCursor(&mut r) == 0 || r.right <= r.left || r.bottom <= r.top {
+            return None;
+        }
+    }
+    Some(Rect {
+        x: r.left as f64,
+        y: r.top as f64,
+        w: (r.right - r.left) as f64,
+        h: (r.bottom - r.top) as f64,
+    })
+}
+
+/// Whether any standard mouse button is physically held down right now.
+pub fn any_mouse_button_down() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+        .into_iter()
+        .any(|vk| unsafe { GetAsyncKeyState(vk as i32) < 0 })
+}
+
 pub fn warp(x: f64, y: f64) {
     unsafe {
         SetCursorPos(x as i32, y as i32);
@@ -239,11 +342,25 @@ pub fn warp(x: f64, y: f64) {
 /// Park and hide our cursor while input goes to the other computer.
 pub fn grab_begin() {
     unsafe {
-        let cx = GetSystemMetrics(SM_CXSCREEN) / 2;
-        let cy = GetSystemMetrics(SM_CYSCREEN) / 2;
-        CENTER_X.store(cx, Ordering::SeqCst);
-        CENTER_Y.store(cy, Ordering::SeqCst);
+        let mut clip = RECT::default();
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vr = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vb = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let use_clip = GetClipCursor(&mut clip) != 0
+            && (clip.right - clip.left) >= 32
+            && (clip.bottom - clip.top) >= 32
+            && (clip.left > vx || clip.top > vy || clip.right < vr || clip.bottom < vb);
+        let (cx, cy) = if use_clip {
+            ((clip.left + clip.right) / 2, (clip.top + clip.bottom) / 2)
+        } else {
+            (GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 2)
+        };
         SetCursorPos(cx, cy);
+        let mut actual = POINT { x: cx, y: cy };
+        let _ = GetCursorPos(&mut actual);
+        CENTER_X.store(actual.x, Ordering::SeqCst);
+        CENTER_Y.store(actual.y, Ordering::SeqCst);
     }
     GRABBED.store(true, Ordering::SeqCst);
     WANT_HIDDEN.store(true, Ordering::SeqCst);

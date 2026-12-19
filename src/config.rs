@@ -23,6 +23,36 @@ impl Layout {
     pub fn placement(&self) -> Placement {
         Placement { side: self.side, offset: self.offset, length: self.length }
     }
+
+    /// Resolve the arrangement in this computer's logical coordinates, clamping it back onto
+    /// the owner's main display if a display mode change (e.g. fullscreen game resolution) left
+    /// the saved span completely outside every current monitor.
+    pub fn placement_here(&self, id: &str, mine: &[Rect], peer: &[Rect]) -> Option<Placement> {
+        let local = self.owner == id;
+        let owner = if local {
+            mine
+        } else if peer.is_empty() {
+            &self.owner_screens
+        } else {
+            peer
+        };
+        let mut p = self.placement();
+        let touches = |r: &Rect| {
+            let (start, length) = crate::geom::along_extent(r, p.side);
+            p.offset < start + length && p.offset + p.length > start
+        };
+        if !owner.iter().any(touches) {
+            let main = owner.iter().find(|r| r.contains(0.0, 0.0)).or_else(|| owner.first())?;
+            let (start, length) = crate::geom::along_extent(main, p.side);
+            let end_aligned = start + length - p.length;
+            p.offset = if p.offset < start { start.min(end_aligned) } else { start.max(end_aligned) };
+        }
+        if local {
+            Some(p)
+        } else {
+            Some(p.mirrored(&crate::geom::union(owner)?, &crate::geom::union(mine)?))
+        }
+    }
 }
 
 /// Where files AirDropped to this Mac go.
@@ -348,5 +378,21 @@ mod tests {
             assert_eq!(back.clipboard_file_max_mb, max_mb);
             assert_eq!(back.reveal_received_files, reveal);
         }
+    }
+
+    #[test]
+    fn placement_here_clamps_when_fullscreen_resolution_shrinks() {
+        let layout = Layout {
+            side: Side::Left,
+            offset: 1100.0,
+            length: 300.0,
+            owner: "win".into(),
+            owner_screens: vec![Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1440.0 }],
+        };
+        let shrunk = [Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }];
+        let p = layout.placement_here("win", &shrunk, &[]).unwrap();
+        assert_eq!(p.side, Side::Left);
+        assert!(p.offset < 1080.0 && p.offset + p.length > 0.0, "expected overlap with 0..1080, got {p:?}");
+        assert_eq!(p.offset, 780.0);
     }
 }

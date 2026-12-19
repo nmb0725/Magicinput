@@ -59,6 +59,9 @@ pub fn union(ds: &[Rect]) -> Option<Rect> {
     Some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
 }
 
+/// Maximum inset from a display edge where a game's `ClipCursor` box still counts as that edge.
+const CLIP_EDGE_INSET: f64 = 16.0;
+
 /// Is the point on the outer `side` edge of the arrangement (no display beyond it)?
 /// The point may lie past the edge (Windows reports where the pointer *would* go).
 pub fn at_edge(ds: &[Rect], x: f64, y: f64, side: Side) -> bool {
@@ -79,6 +82,51 @@ pub fn at_edge(ds: &[Rect], x: f64, y: f64, side: Side) -> bool {
         return false;
     }
     on_edge && !in_any(ds, bx, by)
+}
+
+/// Like `at_edge`, but also recognizes a fullscreen game's `ClipCursor` boundary when it sits
+/// slightly inside an outer display edge (e.g. off-by-one `right = W - 1` or a small border inset).
+pub fn at_edge_with_clip(ds: &[Rect], clip: Option<Rect>, x: f64, y: f64, side: Side) -> bool {
+    if at_edge(ds, x, y, side) {
+        return true;
+    }
+    let Some(clip) = clip else { return false };
+    if clip.w < 1.0 || clip.h < 1.0 {
+        return false;
+    }
+    let Some(d) = display_for(ds, x, y) else { return false };
+    let (cx, cy) = d.clamp(x, y);
+    let (near_edge, on_clip_edge, bx, by, span_ok) = match side {
+        Side::Left => (
+            clip.x > d.x && clip.x <= d.x + CLIP_EDGE_INSET,
+            x < clip.x + 1.0 && y >= clip.y - 1.0 && y <= clip.bottom(),
+            d.x - 0.5,
+            cy,
+            clip.h >= d.h * 0.5,
+        ),
+        Side::Right => (
+            clip.right() < d.right() && clip.right() >= d.right() - CLIP_EDGE_INSET,
+            x >= clip.right() - 1.0 && y >= clip.y - 1.0 && y <= clip.bottom(),
+            d.right(),
+            cy,
+            clip.h >= d.h * 0.5,
+        ),
+        Side::Top => (
+            clip.y > d.y && clip.y <= d.y + CLIP_EDGE_INSET,
+            y < clip.y + 1.0 && x >= clip.x - 1.0 && x <= clip.right(),
+            cx,
+            d.y - 0.5,
+            clip.w >= d.w * 0.5,
+        ),
+        Side::Bottom => (
+            clip.bottom() < d.bottom() && clip.bottom() >= d.bottom() - CLIP_EDGE_INSET,
+            y >= clip.bottom() - 1.0 && x >= clip.x - 1.0 && x <= clip.right(),
+            cx,
+            d.bottom(),
+            clip.w >= d.w * 0.5,
+        ),
+    };
+    near_edge && on_clip_edge && span_ok && !in_any(ds, bx, by)
 }
 
 /// Position along the `side` edge as 0..1 of the whole arrangement.
@@ -320,5 +368,35 @@ mod tests {
         assert_eq!(center(&[r(0.0, 0.0, 1920.0, 1080.0)]), (960.0, 540.0));
         let ds = [r(-1920.0, 0.0, 1920.0, 1080.0), r(0.0, 0.0, 2560.0, 1440.0)];
         assert_eq!(center(&ds), (1280.0, 720.0));
+    }
+
+    #[test]
+    fn at_edge_with_clip_allows_small_fullscreen_inset() {
+        let ds = [r(0.0, 0.0, 2560.0, 1440.0)];
+        let inset = Some(r(1.0, 1.0, 2558.0, 1438.0));
+        assert!(at_edge_with_clip(&ds, inset, 1.0, 720.0, Side::Left));
+        assert!(at_edge_with_clip(&ds, inset, 2558.0, 720.0, Side::Right));
+        assert!(at_edge_with_clip(&ds, inset, 1280.0, 1.0, Side::Top));
+        assert!(at_edge_with_clip(&ds, inset, 1280.0, 1438.0, Side::Bottom));
+        // Off-by-one exclusive right=W-1 clip (max cursor x = W-2).
+        let off_by_one = Some(r(0.0, 0.0, 2559.0, 1440.0));
+        assert!(at_edge_with_clip(&ds, off_by_one, 2558.0, 720.0, Side::Right));
+        // Strictly inside the clip box must not trigger.
+        assert!(!at_edge_with_clip(&ds, inset, 20.0, 720.0, Side::Left));
+        assert!(!at_edge_with_clip(&ds, inset, 2540.0, 720.0, Side::Right));
+    }
+
+    #[test]
+    fn at_edge_with_clip_rejects_center_lock_box_and_inner_edges() {
+        let single = [r(0.0, 0.0, 2560.0, 1440.0)];
+        let center_box = Some(r(1200.0, 640.0, 160.0, 160.0));
+        assert!(!at_edge_with_clip(&single, center_box, 1200.0, 720.0, Side::Left));
+        assert!(!at_edge_with_clip(&single, center_box, 1359.0, 720.0, Side::Right));
+
+        // Inner edge between two Windows monitors must never count as leaving.
+        let dual = [r(0.0, 0.0, 2560.0, 1440.0), r(2560.0, 0.0, 1920.0, 1080.0)];
+        let clip_primary = Some(r(1.0, 1.0, 2558.0, 1438.0));
+        assert!(!at_edge_with_clip(&dual, clip_primary, 2558.0, 500.0, Side::Right));
+        assert!(at_edge_with_clip(&dual, clip_primary, 1.0, 500.0, Side::Left));
     }
 }

@@ -434,6 +434,16 @@ pub fn displays_asleep() -> bool {
     })
 }
 
+/// Active cursor confinement rect (Windows `ClipCursor`); macOS does not expose one.
+pub fn cursor_clip() -> Option<Rect> {
+    None
+}
+
+/// Always `true` on macOS so state tracking stays purely event-driven.
+pub fn any_mouse_button_down() -> bool {
+    true
+}
+
 pub fn warp(x: f64, y: f64) {
     autoreleasepool(|_| unsafe {
         CGWarpMouseCursorPosition(CGPoint { x, y });
