@@ -1786,6 +1786,36 @@ mod tests {
     #[test]
     fn raw_edge_push_crosses_clipped_fullscreen_edge_with_vertical_jitter() {
         let (core, _rx) = connected_with_hotkey("ScrollLock", true);
+        {
+            let mut st = core.st.lock().unwrap();
+            st.displays = vec![Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1440.0 }];
+            st.displays_at = Instant::now();
+            st.side = Some(Side::Left);
+        }
+        let t0 = Instant::now();
+        let res1 = core.handle_raw_edge_push(0.0, 720.0, -8.0, 2.0, None, t0);
+        assert!(res1.is_none());
+        assert_eq!(core.st.lock().unwrap().push, 8.0);
+        // Simulate clamped WH_MOUSE_LL move carrying 1px vertical jitter between raw packets.
+        // Use x = 0.0 so `at_edge` holds regardless of the CI host's real `GetClipCursor()`.
+        assert!(!core.on_local_input(LocalEvent::Move { x: 0.0, y: 721.0, dx: 0.0, dy: 1.0 }));
+        if cfg!(windows) {
+            assert_eq!(core.st.lock().unwrap().push, 8.0);
+        } else {
+            core.st.lock().unwrap().push = 8.0;
+        }
+
+        let res2 = core.handle_raw_edge_push(0.0, 721.0, -8.0, 2.0, None, t0 + Duration::from_millis(16));
+        let Some((_ratio, side, _release)) = res2 else {
+            panic!("expected clipped raw edge push to enter REMOTE");
+        };
+        assert_eq!(side, Side::Left);
+        assert_eq!(core.mode.load(Ordering::SeqCst), REMOTE);
+    }
+
+    #[test]
+    fn raw_edge_push_crosses_inset_clip_rect() {
+        let (core, _rx) = connected_with_hotkey("ScrollLock", true);
         let clip = Some(Rect { x: 1.0, y: 1.0, w: 2558.0, h: 1438.0 });
         {
             let mut st = core.st.lock().unwrap();
@@ -1794,20 +1824,11 @@ mod tests {
             st.side = Some(Side::Left);
         }
         let t0 = Instant::now();
-        let res1 = core.handle_raw_edge_push(1.0, 720.0, -8.0, 2.0, clip, t0);
-        assert!(res1.is_none());
+        assert!(core.handle_raw_edge_push(1.0, 720.0, -8.0, 2.0, clip, t0).is_none());
         assert_eq!(core.st.lock().unwrap().push, 8.0);
-        // Simulate clamped WH_MOUSE_LL move carrying 1px vertical jitter between raw packets.
-        assert!(!core.on_local_input(LocalEvent::Move { x: 1.0, y: 721.0, dx: 0.0, dy: 1.0 }));
-        if cfg!(windows) {
-            assert_eq!(core.st.lock().unwrap().push, 8.0);
-        } else {
-            core.st.lock().unwrap().push = 8.0;
-        }
-
-        let res2 = core.handle_raw_edge_push(1.0, 721.0, -8.0, 2.0, clip, t0 + Duration::from_millis(16));
-        let Some((_ratio, side, _release)) = res2 else {
-            panic!("expected clipped raw edge push to enter REMOTE");
+        let res = core.handle_raw_edge_push(1.0, 721.0, -8.0, 2.0, clip, t0 + Duration::from_millis(16));
+        let Some((_ratio, side, _release)) = res else {
+            panic!("expected inset clipped raw edge push to enter REMOTE");
         };
         assert_eq!(side, Side::Left);
         assert_eq!(core.mode.load(Ordering::SeqCst), REMOTE);
