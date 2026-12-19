@@ -199,8 +199,6 @@ struct State {
     copy_key_down: bool,
     /// Tracks consecutive `Ctrl+C` / `Cmd+C` taps for triggering clipboard file transfer.
     copy_taps: CopyTaps,
-    /// We were clicked last and told the other computer, so its keyboard types here.
-    keyboard_claimed: bool,
     /// Keys and buttons we injected (target side), released when control leaves.
     injected_keys: HashSet<u16>,
     injected_buttons: HashSet<Button>,
@@ -275,7 +273,6 @@ impl Core {
                 swallow_ups: HashSet::new(),
                 copy_key_down: false,
                 copy_taps: CopyTaps::new(long_ago),
-                keyboard_claimed: false,
                 injected_keys: HashSet::new(),
                 injected_buttons: HashSet::new(),
                 cur: (0.0, 0.0),
@@ -388,8 +385,14 @@ impl Core {
     /// Called from the platform's input hook. Returns true if the event must be swallowed.
     pub fn on_local_input(&self, ev: LocalEvent) -> bool {
         let mut st = self.st.lock().unwrap();
-        if matches!(ev, LocalEvent::Key { down: true, .. }) && !self.cfg.read().unwrap().has_keyboard {
-            self.note_own_keyboard();
+        if matches!(ev, LocalEvent::Key { down: true, .. }) {
+            let needs_note = {
+                let c = self.cfg.read().unwrap();
+                c.auto_detect_keyboard && !c.has_keyboard
+            };
+            if needs_note {
+                self.note_own_keyboard();
+            }
         }
         match self.mode.load(Ordering::SeqCst) {
             REMOTE => {
@@ -476,7 +479,6 @@ impl Core {
                                     self.keyboard_home(&mut st);
                                 } else {
                                     let release = take_injected(&mut st);
-                                    st.keyboard_claimed = false;
                                     st.keys_to_peer = true;
                                     st.keyboard_pinned = true;
                                     st.local_motion = 0.0;
@@ -612,12 +614,17 @@ impl Core {
                 // want it back. Hand control home (the other computer's pointer returns to its
                 // edge), so from here they can also cross over with this mouse. Small jitters
                 // of the mouse don't count.
+                let allow_key_takeover = {
+                    let c = self.cfg.read().unwrap();
+                    c.has_keyboard || c.auto_detect_keyboard
+                };
                 let take_over = match ev {
                     LocalEvent::Move { x, y, dx, dy } => {
                         st.cur = (x, y);
                         deliberate_motion(&mut st, dx, dy)
                     }
-                    LocalEvent::Button { down: true, .. } | LocalEvent::Key { down: true, .. } => true,
+                    LocalEvent::Button { down: true, .. } => true,
+                    LocalEvent::Key { down: true, .. } => allow_key_takeover,
                     _ => false,
                 };
                 if take_over {
@@ -628,13 +635,20 @@ impl Core {
                     st.last_switch = Instant::now();
                     st.local_motion = 0.0;
                     self.send(Msg::Leave { ratio });
-                    // Clicking or typing here (not just moving the mouse) also brings the other
-                    // computer's keyboard here.
-                    if matches!(ev, LocalEvent::Button { .. } | LocalEvent::Key { .. }) {
+                    // Clicking or typing here (or trackpad movement on a keyboardless computer)
+                    // also brings the other computer's keyboard here.
+                    let keyboardless = !self.cfg.read().unwrap().has_keyboard;
+                    if keyboardless || matches!(ev, LocalEvent::Button { .. } | LocalEvent::Key { .. }) {
                         self.claim_keyboard(&mut st);
                     }
+                    let trigger = match ev {
+                        LocalEvent::Move { .. } => "mouse move",
+                        LocalEvent::Button { .. } => "mouse click",
+                        LocalEvent::Key { .. } => "key",
+                        LocalEvent::Wheel { .. } => "wheel",
+                    };
                     let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
-                    info!("Using this computer's own mouse/keyboard: taking control back from {name}");
+                    info!("Using this computer's own {trigger}: taking control back from {name}");
                     drop(st);
                     release.run_deferred();
                     self.share_clipboard();
@@ -815,13 +829,15 @@ impl Core {
             // The other computer was clicked: our keyboard types there now.
             Msg::Focus if mode == LOCAL && !st.keyboard_pinned => {
                 let release = take_injected(&mut st);
-                st.keyboard_claimed = false;
+                let was_to_peer = st.keys_to_peer;
                 st.local_motion = 0.0;
                 st.keys_to_peer = self.cfg.read().unwrap().keyboard_follows_click;
                 if st.keys_to_peer {
                     reconcile_local_keys(&mut st);
-                    let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
-                    info!("Keyboard → {name} (it was clicked last)");
+                    if !was_to_peer {
+                        let name = st.peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+                        info!("Keyboard → {name} (it was clicked last)");
+                    }
                 }
                 drop(st);
                 release.run();
@@ -899,7 +915,6 @@ impl Core {
             if st.keys_to_peer && !st.keyboard_pinned {
                 self.keyboard_home(&mut st);
             }
-            st.keyboard_claimed = false;
         }
         if st.peer.is_some() {
             let hint = st.peer.as_ref().and_then(|p| p.side_hint);
@@ -1021,7 +1036,6 @@ impl Core {
         st.swallow_ups.clear();
         st.copy_key_down = false;
         st.copy_taps.reset();
-        st.keyboard_claimed = false;
         let release = take_injected(st);
         st.active_side = side;
         st.last_switch = Instant::now();
@@ -1072,7 +1086,6 @@ impl Core {
         st.swallow_ups.clear();
         st.copy_key_down = false;
         st.copy_taps.reset();
-        st.keyboard_claimed = false;
         st.forwarded_keys.clear();
         let (home, release) = match self.mode.load(Ordering::SeqCst) {
             REMOTE => (Some(self.come_home_state(&mut st, None)), None),
@@ -1124,7 +1137,6 @@ impl Core {
         st.swallow_ups.clear();
         st.copy_key_down = false;
         st.copy_taps.reset();
-        st.keyboard_claimed = false;
         p
     }
 
@@ -1143,14 +1155,17 @@ impl Core {
     /// Not when this computer has a keyboard of its own: then a click here means working here
     /// with that keyboard, and the other computer's keyboard stays where it is.
     fn claim_keyboard(&self, st: &mut State) {
-        if st.peer.is_none() || st.keyboard_pinned || !self.cfg.read().unwrap().keyboard_follows_click {
+        let (follows, has_kb) = {
+            let c = self.cfg.read().unwrap();
+            (c.keyboard_follows_click, c.has_keyboard)
+        };
+        if st.peer.is_none() || st.keyboard_pinned || !follows {
             return;
         }
         if st.keys_to_peer {
             self.keyboard_home(st);
         }
-        if !st.keyboard_claimed && !self.cfg.read().unwrap().has_keyboard {
-            st.keyboard_claimed = true;
+        if !has_kb {
             self.send(Msg::Focus);
         }
     }
@@ -1160,6 +1175,7 @@ impl Core {
     fn note_own_keyboard(&self) {
         self.cfg.write().unwrap().has_keyboard = true;
         info!("This computer has its own keyboard: clicking here won't borrow the other one's");
+        #[cfg(not(test))]
         std::thread::spawn(|| {
             let mut c = Config::load();
             c.has_keyboard = true;
@@ -1224,7 +1240,6 @@ impl Core {
         }
         st.local_buttons.clear();
         st.local_motion = 0.0;
-        st.keyboard_claimed = false;
         st.keyboard_pinned = false;
         st.hotkey_down = false;
         st.swallow_ups.clear();
@@ -2009,5 +2024,91 @@ mod tests {
     #[test]
     fn platform_is_key_down_returns_none_for_unmapped_hid() {
         assert_eq!(platform::is_key_down(0xFFFF), None);
+    }
+
+    #[test]
+    fn repeated_clicks_without_keyboard_reclaim_focus() {
+        let (core, rx) = connected(false);
+        core.on_local_input(LocalEvent::Button { button: Button::Left, down: true });
+        core.on_local_input(LocalEvent::Button { button: Button::Left, down: true });
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![Msg::Focus, Msg::Focus]);
+    }
+
+    #[test]
+    fn keyboardless_trackpad_move_takeover_keeps_keyboard_focus() {
+        let (core, rx) = connected(false);
+        {
+            let mut st = core.st.lock().unwrap();
+            st.displays = vec![Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1440.0 }];
+            st.displays_at = Instant::now();
+            st.active_side = Side::Right;
+            st.cur = (500.0, 500.0);
+        }
+        core.mode.store(CONTROLLED, Ordering::SeqCst);
+        assert!(!core.on_local_input(LocalEvent::Move { x: 540.0, y: 500.0, dx: 40.0, dy: 0.0 }));
+        assert_eq!(core.mode.load(Ordering::SeqCst), LOCAL);
+        let msgs: Vec<Msg> = rx.try_iter().collect();
+        assert_eq!(msgs.len(), 2);
+        assert!(matches!(msgs[0], Msg::Leave { .. }));
+        assert_eq!(msgs[1], Msg::Focus);
+
+        let (core_kb, rx_kb) = connected(true);
+        {
+            let mut st = core_kb.st.lock().unwrap();
+            st.displays = vec![Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1440.0 }];
+            st.displays_at = Instant::now();
+            st.active_side = Side::Right;
+            st.cur = (500.0, 500.0);
+        }
+        core_kb.mode.store(CONTROLLED, Ordering::SeqCst);
+        assert!(!core_kb.on_local_input(LocalEvent::Move { x: 540.0, y: 500.0, dx: 40.0, dy: 0.0 }));
+        let msgs_kb: Vec<Msg> = rx_kb.try_iter().collect();
+        assert_eq!(msgs_kb.len(), 1);
+        assert!(matches!(msgs_kb[0], Msg::Leave { .. }));
+    }
+
+    #[test]
+    fn auto_detect_keyboard_false_keeps_has_keyboard_false() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let core = Core::new(
+            Config { has_keyboard: false, auto_detect_keyboard: false, clipboard: false, ..Config::default() },
+            tx,
+        );
+        core.on_connect(Peer { name: "PC".into(), os: Os::Windows, side_hint: None, screens: vec![], layout: None, layout_time: 0 });
+        core.on_local_input(key(0x04, true));
+        assert!(!core.cfg.read().unwrap().has_keyboard);
+        core.on_local_input(LocalEvent::Button { button: Button::Left, down: true });
+        assert!(matches!(rx.try_recv(), Ok(Msg::Focus)));
+    }
+
+    #[test]
+    fn keyboardless_controlled_ignores_synthetic_key_takeover() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let core = Core::new(
+            Config { has_keyboard: false, auto_detect_keyboard: false, clipboard: false, ..Config::default() },
+            tx,
+        );
+        core.on_connect(Peer { name: "PC".into(), os: Os::Windows, side_hint: None, screens: vec![], layout: None, layout_time: 0 });
+        {
+            let mut st = core.st.lock().unwrap();
+            st.displays = vec![Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1440.0 }];
+            st.displays_at = Instant::now();
+        }
+        core.mode.store(CONTROLLED, Ordering::SeqCst);
+        assert!(!core.on_local_input(key(0x04, true)));
+        assert_eq!(core.mode.load(Ordering::SeqCst), CONTROLLED);
+        assert!(rx.try_recv().is_err());
+
+        // A computer with its own keyboard still takes control back on a local key press.
+        let (core_kb, rx_kb) = connected(true);
+        {
+            let mut st = core_kb.st.lock().unwrap();
+            st.displays = vec![Rect { x: 0.0, y: 0.0, w: 2560.0, h: 1440.0 }];
+            st.displays_at = Instant::now();
+        }
+        core_kb.mode.store(CONTROLLED, Ordering::SeqCst);
+        assert!(!core_kb.on_local_input(key(0x04, true)));
+        assert_eq!(core_kb.mode.load(Ordering::SeqCst), LOCAL);
+        assert!(matches!(rx_kb.try_recv(), Ok(Msg::Leave { .. })));
     }
 }

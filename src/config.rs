@@ -106,6 +106,10 @@ pub struct Config {
     /// This computer's own keyboard has been used, so clicking here never borrows the other
     /// computer's keyboard: each keyboard types on its own computer until the pointer crosses.
     pub has_keyboard: bool,
+    /// Automatically set `has_keyboard = true` on the first local key press. Set `false` alongside
+    /// `has_keyboard = false` on a keyboardless computer (e.g. Mac + trackpad only) so synthetic or
+    /// occasional key events never disable borrowing the other computer's keyboard.
+    pub auto_detect_keyboard: bool,
     /// Hotkey to toggle sending only this computer's keyboard to the other computer
     /// (e.g. "ScrollLock", "Ctrl+Alt+K", or "" to disable).
     pub keyboard_hotkey: String,
@@ -143,6 +147,7 @@ impl Default for Config {
             show_tray: false,
             keyboard_follows_click: true,
             has_keyboard: false,
+            auto_detect_keyboard: true,
             keyboard_hotkey: "ScrollLock".into(),
             clipboard_file_max_mb: 200,
             reveal_received_files: true,
@@ -394,5 +399,18 @@ mod tests {
         assert_eq!(p.side, Side::Left);
         assert!(p.offset < 1080.0 && p.offset + p.length > 0.0, "expected overlap with 0..1080, got {p:?}");
         assert_eq!(p.offset, 780.0);
+    }
+
+    #[test]
+    fn auto_detect_keyboard_defaults_true_and_roundtrips() {
+        let missing: Config = toml::from_str("").unwrap();
+        assert!(!missing.has_keyboard);
+        assert!(missing.auto_detect_keyboard);
+
+        let c = Config { has_keyboard: false, auto_detect_keyboard: false, ..Default::default() };
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert!(!back.has_keyboard);
+        assert!(!back.auto_detect_keyboard);
     }
 }
